@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import shlex
 import struct
 import subprocess
+import sys
+import sysconfig
 import tempfile
 from collections.abc import Iterable, Iterator, Sequence
+from datetime import UTC, datetime
 from itertools import chain, pairwise
 from pathlib import Path
 from typing import Any
 
 from tools import REPO_ROOT
+from tools.project import fingerprint_processor
 from tools.project.analysis_target import target as resolve_target
 
 ROOT = REPO_ROOT
@@ -958,15 +963,24 @@ def _target_contract(target_name: str) -> dict[str, Any]:
     return result
 
 
+_MODEL_CACHE: tuple[int, int, dict[str, Any], str] | None = None
+
+
 def _load_model() -> tuple[dict[str, Any], str]:
+    global _MODEL_CACHE
     try:
+        st = MODEL.stat()
+        if _MODEL_CACHE is not None and _MODEL_CACHE[0] == st.st_mtime_ns and _MODEL_CACHE[1] == st.st_size:
+            return _MODEL_CACHE[2], _MODEL_CACHE[3]
         model_bytes = MODEL.read_bytes()
         model = json.loads(model_bytes.decode("utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise P1MEMachineError(f"cannot load generated machine model: {exc}") from exc
     if model.get("schema") != MODEL_SCHEMA:
         raise P1MEMachineError("generated machine model schema drift")
-    return model, hashlib.sha256(model_bytes).hexdigest()
+    digest = hashlib.sha256(model_bytes).hexdigest()
+    _MODEL_CACHE = (st.st_mtime_ns, st.st_size, model, digest)
+    return model, digest
 
 def _write_drcov(
     report: dict[str, Any],
@@ -1069,12 +1083,438 @@ def _failure_summary(report: dict[str, Any]) -> str:
     return "; ".join(pieces)
 
 
+_BIN_ROWS_MAGIC = b"P1MR\x01\x00\x00\x00"
+_BIN_ROWS_SOURCE = Path(__file__).resolve().with_name("_p1me_binrows.c")
+_BIN_ROWS_MODULE: Any = False
+
+
+def _load_binrows_module() -> Any:
+    """Compile and load the CPython binary-row decoder on demand, or return None."""
+    global _BIN_ROWS_MODULE
+    if _BIN_ROWS_MODULE is not False:
+        return _BIN_ROWS_MODULE
+    _BIN_ROWS_MODULE = None
+    if sys.byteorder != "little" or not _BIN_ROWS_SOURCE.is_file():
+        return None
+    ext_suffix = sysconfig.get_config_var("EXT_SUFFIX")
+    inc_dir = sysconfig.get_paths().get("include")
+    if not ext_suffix or not inc_dir or not Path(inc_dir, "Python.h").is_file():
+        return None
+    cache_dir = ROOT / "build" / "cache" / "p1me-binrows"
+    digest = hashlib.sha256(_BIN_ROWS_SOURCE.read_bytes()).hexdigest()[:16]
+    tag = getattr(sys.implementation, "cache_tag", f"py{sys.version_info.major}{sys.version_info.minor}")
+    so_path = cache_dir / f"_p1me_binrows_{digest}_{tag}{ext_suffix}"
+    if not so_path.is_file():
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cc = os.environ.get("P1ME_WINDOWGRAPH_CC") or os.environ.get("CC") or "cc"
+        link_flags = (
+            ["-bundle", "-undefined", "dynamic_lookup"]
+            if sys.platform == "darwin"
+            else ["-shared", "-fPIC"]
+        )
+        tmp_so = cache_dir / f"._p1me_binrows_{os.getpid()}_{digest}{ext_suffix}"
+        try:
+            proc = subprocess.run(
+                [cc, "-O3", "-std=c11", *link_flags, f"-I{inc_dir}",
+                 str(_BIN_ROWS_SOURCE), "-o", str(tmp_so)],
+                capture_output=True, text=True, check=False,
+            )
+            if proc.returncode != 0 or not tmp_so.is_file():
+                tmp_so.unlink(missing_ok=True)
+                return None
+            os.replace(tmp_so, so_path)
+        except OSError:
+            tmp_so.unlink(missing_ok=True)
+            return None
+    try:
+        spec = importlib.util.spec_from_file_location("_p1me_binrows", so_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _BIN_ROWS_MODULE = mod
+    except (OSError, ImportError):
+        return None
+    return _BIN_ROWS_MODULE
+
+
+def _decode_mem_rows_py(
+    buf: memoryview, layouts: list[tuple[str, int, str, str | None]],
+) -> list[dict[str, Any]]:
+    hex_cache: dict[int, str] = {}
+    out: list[dict[str, Any]] = []
+    for w0, w1 in struct.iter_unpack("<QQ", buf):
+        pc = w0 & 0xFFFFFFFF
+        addr = w0 >> 32
+        pcs = hex_cache.get(pc)
+        if pcs is None:
+            pcs = f"0x{pc:08X}"
+            hex_cache[pc] = pcs
+        addrs = hex_cache.get(addr)
+        if addrs is None:
+            addrs = f"0x{addr:08X}"
+            hex_cache[addr] = addrs
+        kind, size, evidence, initiator = layouts[w1 >> 48]
+        row: dict[str, Any] = {
+            "kind": kind,
+            "pc": pcs,
+            "instruction": w1 & 0xFFFFFFFFFFFF,
+            "address": addrs,
+            "size": size,
+            "evidence": evidence,
+        }
+        if initiator is not None:
+            row["initiator"] = initiator
+        out.append(row)
+    return out
+
+
+def _decode_alias_rows_py(buf: memoryview) -> list[dict[str, Any]]:
+    hex_cache: dict[int, str] = {}
+    out: list[dict[str, Any]] = []
+    for fr, to, size in struct.iter_unpack("<III", buf):
+        frs = hex_cache.get(fr)
+        if frs is None:
+            frs = f"0x{fr:08X}"
+            hex_cache[fr] = frs
+        tos = hex_cache.get(to)
+        if tos is None:
+            tos = f"0x{to:08X}"
+            hex_cache[to] = tos
+        out.append({"kind": "alias-write", "from": frs, "to": tos, "size": size})
+    return out
+
+
+def _decode_binary_rows(path: Path) -> tuple[list[list[dict[str, Any]]], list[list[dict[str, Any]]]]:
+    raw = memoryview(path.read_bytes())
+    if len(raw) < 12 or raw[:8].tobytes() != _BIN_ROWS_MAGIC:
+        raise P1MEMachineError(f"invalid P1M-E binary row header: {path}")
+    (scenario_count,) = struct.unpack_from("<I", raw, 8)
+    pos = 12
+    native = _load_binrows_module()
+    all_mem: list[list[dict[str, Any]]] = []
+    all_alias: list[list[dict[str, Any]]] = []
+    for _ in range(scenario_count):
+        (layout_count,) = struct.unpack_from("<I", raw, pos)
+        pos += 4
+        layouts: list[tuple[str, int, str, str | None]] = []
+        for _ in range(layout_count):
+            write_flag, size, ev_len = struct.unpack_from("<BII", raw, pos)
+            pos += 9
+            evidence = raw[pos:pos + ev_len].tobytes().decode("utf-8")
+            pos += ev_len
+            (init_len,) = struct.unpack_from("<i", raw, pos)
+            pos += 4
+            if init_len >= 0:
+                initiator: str | None = raw[pos:pos + init_len].tobytes().decode("utf-8")
+                pos += init_len
+            else:
+                initiator = None
+            layouts.append(("write" if write_flag else "read", size, evidence, initiator))
+        (mem_count,) = struct.unpack_from("<Q", raw, pos)
+        pos += 8
+        mem_end = pos + mem_count * 16
+        if mem_count:
+            mem_view = raw[pos:mem_end]
+            mem_rows = native.decode_mem(mem_view, layouts) if native is not None else _decode_mem_rows_py(mem_view, layouts)
+        else:
+            mem_rows = []
+        pos = mem_end
+        (alias_count,) = struct.unpack_from("<Q", raw, pos)
+        pos += 8
+        alias_end = pos + alias_count * 12
+        if alias_count:
+            alias_view = raw[pos:alias_end]
+            alias_rows = native.decode_alias(alias_view) if native is not None else _decode_alias_rows_py(alias_view)
+        else:
+            alias_rows = []
+        pos = alias_end
+        all_mem.append(mem_rows)
+        all_alias.append(alias_rows)
+    return all_mem, all_alias
+
+
+def _hydrate_mem_field(value: Any, all_mem: list[list[dict[str, Any]]]) -> Any:
+    if isinstance(value, dict) and "$p1me_bin_mem" in value:
+        scenario_idx, start, end = value["$p1me_bin_mem"]
+        rows = all_mem[scenario_idx]
+        return rows if start == 0 and end == len(rows) else rows[start:end]
+    return value
+
+
+def _hydrate_event_list(value: Any, all_alias: list[list[dict[str, Any]]]) -> Any:
+    if not isinstance(value, list) or not value:
+        return value
+    has_marker = any(isinstance(item, dict) and "$p1me_bin_alias" in item for item in value)
+    if not has_marker:
+        return value
+    if len(value) == 1:
+        scenario_idx, start, end = value[0]["$p1me_bin_alias"]
+        rows = all_alias[scenario_idx]
+        return rows if start == 0 and end == len(rows) else rows[start:end]
+    out: list[Any] = []
+    for item in value:
+        if isinstance(item, dict) and "$p1me_bin_alias" in item:
+            scenario_idx, start, end = item["$p1me_bin_alias"]
+            out.extend(all_alias[scenario_idx][start:end])
+        else:
+            out.append(item)
+    return out
+
+
+def _hydrate_report(
+    report: dict[str, Any],
+    all_mem: list[list[dict[str, Any]]],
+    all_alias: list[list[dict[str, Any]]],
+) -> dict[str, Any]:
+    if "memory_accesses" in report:
+        report["memory_accesses"] = _hydrate_mem_field(report["memory_accesses"], all_mem)
+    if "device_events" in report:
+        report["device_events"] = _hydrate_event_list(report["device_events"], all_alias)
+    checkpointing = report.get("checkpointing")
+    if isinstance(checkpointing, dict):
+        for trial in checkpointing.get("trials", ()):
+            if isinstance(trial, dict):
+                if "memory_rows" in trial:
+                    trial["memory_rows"] = _hydrate_mem_field(trial["memory_rows"], all_mem)
+                if "event_rows" in trial:
+                    trial["event_rows"] = _hydrate_event_list(trial["event_rows"], all_alias)
+    return report
+
+
 def _machine_command(contract_path: Path, batch_report: Path) -> list[str]:
     return [
         str(ROOT / "tools" / "g"), "script", "run", str(SCRIPT), "--",
         str(contract_path),
         str(batch_report),
     ]
+
+
+def _parse_processor_env(path: Path) -> dict[str, str] | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line.startswith("export "):
+            continue
+        rest = line[7:]
+        key, sep, raw_val = rest.partition("=")
+        if not sep or "$" in raw_val:
+            continue
+        if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ('"', "'"):
+            values[key] = raw_val[1:-1]
+        else:
+            values[key] = raw_val
+    return values
+
+
+def _vendored_cli_current(vendored_bin: Path) -> bool:
+    if not os.access(vendored_bin, os.X_OK):
+        return False
+    try:
+        bin_mtime = vendored_bin.stat().st_mtime_ns
+    except OSError:
+        return False
+    vendor_src = ROOT / "ghidra" / "ghidra-cli" / "src"
+    if not vendor_src.is_dir():
+        return True
+    stack = [vendor_src]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                    elif (
+                        entry.name.endswith((".rs", ".java"))
+                        and entry.is_file(follow_symlinks=False)
+                        and entry.stat(follow_symlinks=False).st_mtime_ns > bin_mtime
+                    ):
+                        return False
+        except OSError:
+            return False
+    return True
+
+
+def _resolve_direct_cli(
+    target_name: str,
+    environment: dict[str, str],
+    contract_path: Path,
+    batch_report_path: Path,
+) -> tuple[list[str], dict[str, str]] | None:
+    """Bypass tools/g shell startup when the canonical Ghidra env, CLI, and project are ready."""
+    # Any non-canonical override falls back to tools/g so test fixtures keep their exact path.
+    if (
+        environment.get("GHIDRA_NO_BOOTSTRAP", "0") != "0"
+        or environment.get("GHIDRA_ENV_FORCE_REBUILD", "0") != "0"
+        or environment.get("GHIDRA_ALLOW_SYSTEM_CLI", "0") != "0"
+        or environment.get("GHIDRA_DISABLE_EMULATION_PATCH", "0") != "0"
+        or environment.get("GHIDRA_AGENT") == "1"
+        or "GHIDRA_PROCESSOR_ENV_FILE" in environment
+        or "GHIDRA_FINGERPRINT_TOOL" in environment
+        or "GHIDRA_INSTALL_SCRIPT" in environment
+        or "BUILD_CACHE" in environment
+        or "BUILD_OUT" in environment
+        or "BUILD_WORK" in environment
+    ):
+        return None
+
+    _, row = resolve_target(target_name)
+    project_name = row.get("project_name")
+    program_name = row.get("program_name")
+    work_dir_rel = row.get("work_dir")
+    if not project_name or not program_name or not work_dir_rel:
+        return None
+    work_dir = Path(environment.get("GHIDRA_PROJECT") or (ROOT / work_dir_rel)).expanduser().resolve()
+    committed_root = (ROOT / "projects").resolve()
+    if work_dir == committed_root or committed_root in work_dir.parents:
+        raise P1MEMachineError(
+            "REFUSING: working project resolves inside a committed project snapshot namespace.",
+        )
+    if not (work_dir / f"{project_name}.rep").is_dir():
+        return None
+
+    build_cache = ROOT / "build" / "cache"
+    build_out = ROOT / "build" / "out"
+    build_work = ROOT / "build" / "work"
+    vendored_bin = build_cache / "ghidra-cli" / "ghidra"
+    if not _vendored_cli_current(vendored_bin):
+        return None
+
+    cached = _parse_processor_env(build_cache / "ghidra-processor.env")
+    if cached is None:
+        return None
+    if cached.get("GHIDRA_VERSION") != "12.2" or cached.get("GHIDRA_CLI_VERSION") != "0.2.1":
+        return None
+    ghidra_home = Path(cached.get("GHIDRA_HOME", ""))
+    app_props = ghidra_home / "Ghidra" / "application.properties"
+    iso_home = build_cache / "ghidra-home"
+    ext_dir = iso_home / "Library" / "ghidra" / "ghidra_12.2_PUBLIC" / "Extensions" / "Renesas_v850"
+    build_dir = build_cache / "processor-extension-src" / "Renesas_v850"
+    manifest_path = build_out / "processor_manifest.json"
+    emulation_patch = build_cache / "ghidra-runtime-patches" / "EmulationSymbolsCache"
+    slab_module_str = cached.get("GHIDRA_P1ME_SLAB_MODULE", "")
+    slab_module = Path(slab_module_str) if slab_module_str else None
+    runtime_id = cached.get("GHIDRA_P1ME_RUNTIME_ID", "")
+    runner_path = cached.get("GHIDRA_P1ME_WINDOWGRAPH_RUNNER", "")
+
+    if (
+        not app_props.is_file()
+        or cached.get("GHIDRA_ISOLATED_HOME") != str(iso_home)
+        or cached.get("V850_EXT_DIR") != str(ext_dir)
+        or not (ext_dir / "data" / "languages" / "v850e3.sla").is_file()
+        or cached.get("V850_BUILD_DIR") != str(build_dir)
+        or cached.get("PROCESSOR_MANIFEST") != str(manifest_path)
+        or not manifest_path.is_file()
+        or cached.get("GHIDRA_EMULATION_PATCH") != str(emulation_patch)
+        or not (emulation_patch / "Module.manifest").is_file()
+        or slab_module is None
+        or not (slab_module / "Module.manifest").is_file()
+        or not runtime_id
+        or (runner_path and not Path(runner_path).is_file())
+    ):
+        return None
+
+    try:
+        slab_root = (build_cache / "ghidra-runtime-patches").resolve()
+        if (
+            slab_module.name != "EmulationCoherentSlab"
+            or slab_module.parent.parent != slab_root
+            or not slab_module.parent.name.startswith("coherent-slab.")
+        ):
+            return None
+        patch_class = emulation_patch / "bin" / "main" / "ghidra" / "pcode" / "exec" / "SymbolsCache.class"
+        slab_class = slab_module / "bin" / "main" / "ghidra" / "generic" / "util" / "datastruct" / "SemisparseByteArray.class"
+        if not patch_class.is_file() or not slab_class.is_file():
+            return None
+        if not fingerprint_processor._check_cached_runtime(
+            str(app_props),
+            cached.get("GHIDRA_EMULATION_PATCH_SOURCE_SHA256", ""),
+            str(patch_class),
+            cached.get("GHIDRA_EMULATION_PATCH_SHA256", ""),
+            str(slab_class),
+            cached.get("GHIDRA_P1ME_SLAB_CLASS_SHA256", ""),
+            cached.get("GHIDRA_P1ME_RUNTIME_SOURCE_SHA256", ""),
+        ):
+            return None
+        expected_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        actual_manifest = fingerprint_processor.build_manifest()
+        if any(
+            expected_manifest.get(field) != actual_manifest.get(field)
+            for field in ("schema_version", "language_id", "source_fingerprint", "files")
+        ):
+            return None
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+    # Write the same project-affine mutation marker as tools/g + project_marker.sh.
+    marker_key = hashlib.sha256(str(work_dir).encode()).hexdigest()
+    marker_path = build_work.resolve(strict=False) / "ghidra-session-dirty" / f"{marker_key}.marker"
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    marker_path.write_text(f"project={work_dir}\ntimestamp={ts}\n", encoding="utf-8")
+
+    direct_env = environment.copy()
+    direct_env.pop("GHIDRA_PROJECT_DIR", None)
+    direct_env["ROOT"] = str(ROOT)
+    direct_env["GHIDRA_HOME"] = str(ghidra_home)
+    direct_env["GHIDRA_INSTALL_DIR"] = str(ghidra_home)
+    direct_env["GHIDRA_ISOLATED_HOME"] = str(iso_home)
+    direct_env["V850_EXT_DIR"] = str(ext_dir)
+    direct_env["V850_BUILD_DIR"] = str(build_dir)
+    direct_env["PROCESSOR_MANIFEST"] = str(manifest_path)
+    direct_env["GHIDRA_VERSION"] = "12.2"
+    direct_env["GHIDRA_CLI_VERSION"] = "0.2.1"
+    direct_env["GHIDRA_EMULATION_PATCH"] = str(emulation_patch)
+    direct_env["GHIDRA_EMULATION_PATCH_SHA256"] = cached["GHIDRA_EMULATION_PATCH_SHA256"]
+    direct_env["GHIDRA_EMULATION_PATCH_SOURCE_SHA256"] = cached["GHIDRA_EMULATION_PATCH_SOURCE_SHA256"]
+    direct_env["GHIDRA_P1ME_RUNTIME_ID"] = runtime_id
+    direct_env["GHIDRA_CLI_REQUIRED_RUNTIME"] = runtime_id
+    direct_env["GHIDRA_ENV_READY"] = "1"
+
+    daemon_max_heap = row.get("daemon_max_heap")
+    if daemon_max_heap:
+        direct_env["GHIDRA_HEADLESS_MAXMEM"] = str(daemon_max_heap)
+
+    modules = f"{emulation_patch}:{slab_module}"
+    java_opts = (
+        f"{direct_env.get('GHIDRA_JAVA_OPTIONS', '')} "
+        f"-Dghidra.external.modules={modules} "
+        f"-Dghidra.cli.runtime.id={runtime_id} "
+        f"-Duser.home={iso_home}"
+    )
+    if runner_path:
+        wg_cache = build_cache / "p1me-windowgraph"
+        direct_env["P1ME_WINDOWGRAPH_SOURCE"] = str(ROOT / "ghidra" / "runtime-patches" / "windowgraph")
+        direct_env["P1ME_WINDOWGRAPH_RUNNER_CACHE"] = str(wg_cache)
+        direct_env.setdefault("P1ME_WINDOWGRAPH_CACHE", str(wg_cache))
+        direct_env.setdefault("P1ME_WINDOWGRAPH_CC", direct_env.get("CC") or "cc")
+        java_opts += " --enable-native-access=ALL-UNNAMED"
+    else:
+        direct_env.pop("P1ME_WINDOWGRAPH_SOURCE", None)
+        direct_env.pop("P1ME_WINDOWGRAPH_RUNNER_CACHE", None)
+    direct_env["GHIDRA_JAVA_OPTIONS"] = java_opts
+    direct_env["GHIDRA_HEADLESS_JAVA_OPTIONS"] = (
+        f"{direct_env.get('GHIDRA_HEADLESS_JAVA_OPTIONS', '')} -Duser.home={iso_home}"
+    )
+
+    uv_env = direct_env.get("UV_PROJECT_ENVIRONMENT", ".venv")
+    pyghidra_py = Path(uv_env) / "bin" / "python" if uv_env.startswith("/") else ROOT / uv_env / "bin" / "python"
+    direct_env["GHIDRA_CLI_PYGHIDRA_PYTHON"] = str(pyghidra_py)
+
+    command = [
+        str(vendored_bin),
+        "--projects-dir", str(work_dir),
+        "--project", str(project_name),
+        "--program", str(program_name),
+        "script", "run", str(SCRIPT), "--",
+        str(contract_path),
+        str(batch_report_path),
+    ]
+    return command, direct_env
 
 
 def _execute(
@@ -1106,8 +1546,8 @@ def _execute(
         tmp_path = Path(tmp)
         contract_path = tmp_path / "run-contract.json"
         batch_report_path = tmp_path / "batch-report.json"
+        binary_rows_path = tmp_path / "batch-rows.bin" if report_outputs is None else None
         contract_path.write_text(json.dumps(contract, separators=(",", ":")), encoding="utf-8")
-        command = _machine_command(contract_path, batch_report_path)
         environment = os.environ.copy()
         # The contract has already resolved the target. Keep tools/g's project
         # guards and environment setup without validating again via tools/gtarget.
@@ -1121,8 +1561,15 @@ def _execute(
             environment["GHIDRA_HEADLESS_JAVA_OPTIONS"] = (
                 f"-XX:CICompilerCount=4 {options}".rstrip()
             )
+        direct = _resolve_direct_cli(target["name"], environment, contract_path, batch_report_path)
+        if direct is not None:
+            command, environment = direct
+        else:
+            command = _machine_command(contract_path, batch_report_path)
         if instruction_trace:
             command.append("--instruction-trace")
+        if binary_rows_path is not None:
+            command.extend(["--binary-rows", str(binary_rows_path)])
         if report_outputs is not None:
             outputs_path = tmp_path / "report-outputs.json"
             outputs_path.write_text(json.dumps(report_outputs), encoding="utf-8")
@@ -1147,6 +1594,11 @@ def _execute(
             )
         with batch_report_path.open(encoding="utf-8") as stream:
             batch = json.load(stream)
+        if binary_rows_path is not None and binary_rows_path.is_file():
+            all_mem, all_alias = _decode_binary_rows(binary_rows_path)
+            for report in batch.get("reports", ()):
+                if isinstance(report, dict):
+                    _hydrate_report(report, all_mem, all_alias)
     expected_schema = (
         "rh850-p1me-machine-report-manifest-v1"
         if report_outputs is not None else "rh850-p1me-machine-batch-report-v1"
@@ -1156,12 +1608,32 @@ def _execute(
     return batch
 
 
+def _load_spooled_report(
+    report_path: Path,
+    skeleton_path: Path | None,
+    binary_rows_path: Path | None,
+) -> dict[str, Any]:
+    if (
+        skeleton_path is not None
+        and binary_rows_path is not None
+        and skeleton_path.is_file()
+        and binary_rows_path.is_file()
+    ):
+        with skeleton_path.open(encoding="utf-8") as stream:
+            report = json.load(stream)
+        all_mem, all_alias = _decode_binary_rows(binary_rows_path)
+        return _hydrate_report(report, all_mem, all_alias)
+    with report_path.open(encoding="utf-8") as stream:
+        return json.load(stream)
+
+
 def _spool_reports(
     target: str,
     scenarios: Sequence[Path],
     output_dir: Path,
     *,
     instruction_trace: bool = False,
+    sidecar_dir: Path | None = None,
 ) -> list[tuple[Path, dict[str, Any]]]:
     output_dir = _absolute_input(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1182,6 +1654,9 @@ def _spool_reports(
             drcov_paths[index].unlink(missing_ok=True)
             row["instruction_spool"] = str(trace_paths[index])
             row["drcov_path"] = str(drcov_paths[index])
+        if sidecar_dir is not None:
+            row["binary_skeleton"] = str(sidecar_dir / f"{index}.skeleton.json")
+            row["binary_rows"] = str(sidecar_dir / f"{index}.rows.bin")
         outputs.append(row)
 
     try:
@@ -1227,13 +1702,22 @@ def capture_many(
     instruction_trace: bool = False,
 ) -> list[dict[str, Any]]:
     reports = []
-    for path, verdict in _spool_reports(target, scenarios, output_dir, instruction_trace=instruction_trace):
-        with path.open(encoding="utf-8") as stream:
-            report = json.load(stream)
-        if report.get("passed") != verdict["passed"]:
-            raise P1MEMachineError(f"machine verdict disagrees with trial report: {path}")
-        report["report_path"] = str(path)
-        reports.append(report)
+    with tempfile.TemporaryDirectory(prefix="p1me-binrows-", dir=ROOT / "build" / "tmp") as sidecar:
+        sidecar_dir = Path(sidecar)
+        completed = _spool_reports(
+            target, scenarios, output_dir,
+            instruction_trace=instruction_trace, sidecar_dir=sidecar_dir,
+        )
+        for index, (path, verdict) in enumerate(completed):
+            report = _load_spooled_report(
+                path,
+                sidecar_dir / f"{index}.skeleton.json",
+                sidecar_dir / f"{index}.rows.bin",
+            )
+            if report.get("passed") != verdict["passed"]:
+                raise P1MEMachineError(f"machine verdict disagrees with trial report: {path}")
+            report["report_path"] = str(path)
+            reports.append(report)
     return reports
 
 
@@ -1266,37 +1750,44 @@ def run(
     report_path = _absolute_input(report_path)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.unlink(missing_ok=True)
-    output_row: dict[str, str] = {"report": str(report_path)}
-    trace_path: Path | None = None
-    drcov_path: Path | None = None
-    if instruction_trace:
-        trace_path = report_path.with_name(f".{Path(scenario_path).stem}.instructions.bin")
-        drcov_path = report_path.with_name(f"{Path(scenario_path).stem}.drcov")
-        trace_path.unlink(missing_ok=True)
-        drcov_path.unlink(missing_ok=True)
-        output_row["instruction_spool"] = str(trace_path)
-        output_row["drcov_path"] = str(drcov_path)
-    try:
-        manifest = _execute(
-            target_name, [scenario_path],
-            instruction_trace=instruction_trace,
-            report_outputs=[output_row],
-        )
-        verdicts = manifest.get("reports")
-        if not isinstance(verdicts, list) or len(verdicts) != 1 or not report_path.is_file():
-            raise P1MEMachineError(f"machine did not spool trial report: {report_path}")
+    with tempfile.TemporaryDirectory(prefix="p1me-binrows-", dir=ROOT / "build" / "tmp") as sidecar:
+        sidecar_dir = Path(sidecar)
+        skeleton_path = sidecar_dir / "report.skeleton.json"
+        binary_rows_path = sidecar_dir / "report.rows.bin"
+        output_row: dict[str, str] = {
+            "report": str(report_path),
+            "binary_skeleton": str(skeleton_path),
+            "binary_rows": str(binary_rows_path),
+        }
+        trace_path: Path | None = None
+        drcov_path: Path | None = None
         if instruction_trace:
-            assert trace_path is not None and drcov_path is not None
-            _write_drcov_instructions(
-                _spooled_instructions(trace_path),
-                _target_contract(target_name),
-                drcov_path,
-            )
-    finally:
-        if trace_path is not None:
+            trace_path = report_path.with_name(f".{Path(scenario_path).stem}.instructions.bin")
+            drcov_path = report_path.with_name(f"{Path(scenario_path).stem}.drcov")
             trace_path.unlink(missing_ok=True)
-    with report_path.open(encoding="utf-8") as stream:
-        report = json.load(stream)
+            drcov_path.unlink(missing_ok=True)
+            output_row["instruction_spool"] = str(trace_path)
+            output_row["drcov_path"] = str(drcov_path)
+        try:
+            manifest = _execute(
+                target_name, [scenario_path],
+                instruction_trace=instruction_trace,
+                report_outputs=[output_row],
+            )
+            verdicts = manifest.get("reports")
+            if not isinstance(verdicts, list) or len(verdicts) != 1 or not report_path.is_file():
+                raise P1MEMachineError(f"machine did not spool trial report: {report_path}")
+            if instruction_trace:
+                assert trace_path is not None and drcov_path is not None
+                _write_drcov_instructions(
+                    _spooled_instructions(trace_path),
+                    _target_contract(target_name),
+                    drcov_path,
+                )
+        finally:
+            if trace_path is not None:
+                trace_path.unlink(missing_ok=True)
+        report = _load_spooled_report(report_path, skeleton_path, binary_rows_path)
     report["report_path"] = str(report_path)
     if not report.get("passed"):
         raise P1MEMachineError(_failure_summary(report))

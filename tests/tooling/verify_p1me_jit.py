@@ -11,9 +11,11 @@ from tools.emulation.p1me_machine import (
     P1MEMachineError,
     _execute,
     _failure_summary,
+    _resolve_direct_cli,
     _run_cli,
     _target_contract,
     _write_drcov,
+    run,
 )
 
 TARGET = "camry-8965F3307000"
@@ -560,6 +562,36 @@ def _verify_binary_capture_boundaries(root: Path, schema: str) -> None:
     assert "external-memory-write" in interleaved_kinds
     mid = interleaved_kinds.index("external-memory-write")
     assert mid > 0 and interleaved_kinds[mid - 1] == "alias-write" and interleaved_kinds[mid + 1] == "alias-write"
+
+    # Disk .report.json (JSON-formatted), C-ext binary hydration, and pure-Python binary hydration must agree.
+    spooled_path = root / "binary-interleave-jit.report.json"
+    spooled = run(TARGET, paths[1], spooled_path)
+    disk_report = json.loads(spooled_path.read_text(encoding="utf-8"))
+    with patch("tools.emulation.p1me_machine._load_binrows_module", return_value=None):
+        py_decoded, = _execute(TARGET, [paths[1]])["reports"]
+    for key in ("memory_accesses", "device_events", "trace_lost_address"):
+        assert spooled[key] == disk_report[key] == py_decoded[key], key
+    for a, b, c in zip(
+        spooled["checkpointing"]["trials"],
+        disk_report["checkpointing"]["trials"],
+        py_decoded["checkpointing"]["trials"],
+        strict=True,
+    ):
+        for key in ("memory_rows", "event_rows", "event_kind_counts"):
+            assert a.get(key) == b.get(key) == c.get(key), (a["name"], key)
+
+    # Direct CLI bypass must preserve tools/g's committed-snapshot refusal.
+    try:
+        _resolve_direct_cli(
+            TARGET,
+            {"GHIDRA_PROJECT": str(REPO_ROOT / "projects" / "camry-8965F3307000")},
+            root / "contract.json",
+            root / "batch.json",
+        )
+    except P1MEMachineError:
+        pass
+    else:
+        raise AssertionError("_resolve_direct_cli accepted a committed projects/ path")
 
     # Cross the 1,048,576 memory-row cap inside native execution: memory rows stop at 1,048,576,
     # alias-writes keep accumulating, and writing an uncovered address after the cap sets trace_lost_address.

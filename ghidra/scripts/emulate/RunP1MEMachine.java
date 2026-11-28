@@ -68,6 +68,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
@@ -780,7 +781,7 @@ public class RunP1MEMachine extends GhidraScript {
                 return;
             }
             try {
-                ByteBuffer buf = ByteBuffer.allocate(CHUNK_ROWS * 16).order(ByteOrder.nativeOrder());
+                ByteBuffer buf = ByteBuffer.allocate(CHUNK_ROWS * 16).order(ByteOrder.LITTLE_ENDIAN);
                 if (spill == null) {
                     Path file = Files.createTempFile(directory, ".p1me-memory-", ".bin");
                     try {
@@ -884,8 +885,20 @@ public class RunP1MEMachine extends GhidraScript {
         }
 
         void writeTo(JsonWriter destination, FileChannel report, int trial) throws IOException {
+            writeTo(destination, report, trial, -1);
+        }
+
+        void writeTo(JsonWriter destination, FileChannel report, int trial,
+                int binaryScenarioIdx) throws IOException {
             sealed = true;
             Span span = trial < 0 ? new Span(0, totalStored) : trials.get(trial);
+            if (binaryScenarioIdx >= 0 && span.start < span.end) {
+                destination.beginObject()
+                    .name("$p1me_bin_mem").beginArray()
+                    .value(binaryScenarioIdx).value(span.start).value(span.end)
+                    .endArray().endObject();
+                return;
+            }
             destination.beginArray();
             if (span.start < span.end) {
                 destination.flush();
@@ -894,12 +907,66 @@ public class RunP1MEMachine extends GhidraScript {
             destination.endArray();
         }
 
+        void writeBinary(FileChannel out) throws IOException {
+            sealed = true;
+            ByteBuffer hdr = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+            hdr.putInt(layoutCount).flip();
+            while (hdr.hasRemaining()) out.write(hdr);
+            for (int i = 0; i < layoutCount; i++) {
+                AccessLayout layout = layouts[i];
+                byte[] ev = layout.evidence.getBytes(StandardCharsets.UTF_8);
+                byte[] init = layout.initiator == null ? null : layout.initiator.getBytes(StandardCharsets.UTF_8);
+                ByteBuffer lb = ByteBuffer.allocate(1 + 4 + 4 + ev.length + 4 + (init == null ? 0 : init.length))
+                    .order(ByteOrder.LITTLE_ENDIAN);
+                lb.put((byte) (layout.write ? 1 : 0));
+                lb.putInt(layout.size);
+                lb.putInt(ev.length);
+                lb.put(ev);
+                if (init == null) lb.putInt(-1);
+                else {
+                    lb.putInt(init.length);
+                    lb.put(init);
+                }
+                lb.flip();
+                while (lb.hasRemaining()) out.write(lb);
+            }
+            ByteBuffer cnt = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+            cnt.putLong(totalStored).flip();
+            while (cnt.hasRemaining()) out.write(cnt);
+            if (totalStored == 0) return;
+            if (spill != null && spilledRows > 0) {
+                long remaining = spilledRows * 16L;
+                long pos = 0;
+                while (remaining > 0) {
+                    long n = spill.transferTo(pos, remaining, out);
+                    if (n <= 0) throw new IOException("incomplete memory binary transfer");
+                    pos += n;
+                    remaining -= n;
+                }
+            }
+            if (!fullChunks.isEmpty() || currentRows > 0) {
+                ByteBuffer buf = ByteBuffer.allocate(CHUNK_ROWS * 16).order(ByteOrder.LITTLE_ENDIAN);
+                for (long[] chunk : fullChunks) {
+                    buf.clear();
+                    buf.asLongBuffer().put(chunk);
+                    buf.position(0).limit(CHUNK_ROWS * 16);
+                    while (buf.hasRemaining()) out.write(buf);
+                }
+                if (currentRows > 0) {
+                    buf.clear();
+                    buf.asLongBuffer().put(current, 0, currentRows * 2);
+                    buf.position(0).limit(currentRows * 16);
+                    while (buf.hasRemaining()) out.write(buf);
+                }
+            }
+        }
+
         private void writeSpan(FileChannel report, long start, long end) throws IOException {
             int maxRowBytes = 256;
             for (int i = 0; i < layoutCount; i++) {
                 if (layouts[i].maxRowBytes > maxRowBytes) maxRowBytes = layouts[i].maxRowBytes;
             }
-            byte[] out = new byte[Math.max(256 * 1024, maxRowBytes)];
+            byte[] out = new byte[Math.max(1024 * 1024, maxRowBytes)];
             ByteBuffer outBuf = ByteBuffer.wrap(out);
             byte[] scratch = new byte[20];
             int outPos = 0;
@@ -916,7 +983,7 @@ public class RunP1MEMachine extends GhidraScript {
                     int chunkIdx = (int) (row / CHUNK_ROWS);
                     off = (int) (row % CHUNK_ROWS);
                     if (spillBuf == null) {
-                        spillBuf = ByteBuffer.allocate(CHUNK_ROWS * 16).order(ByteOrder.nativeOrder());
+                        spillBuf = ByteBuffer.allocate(CHUNK_ROWS * 16).order(ByteOrder.LITTLE_ENDIAN);
                         spillLongs = new long[CHUNK_ROWS * 2];
                     }
                     if (chunkIdx != loadedSpillChunk) {
@@ -1008,7 +1075,7 @@ public class RunP1MEMachine extends GhidraScript {
                     return;
                 }
                 try {
-                    ByteBuffer buf = ByteBuffer.allocate(ALIAS_CHUNK_ROWS * 12).order(ByteOrder.nativeOrder());
+                    ByteBuffer buf = ByteBuffer.allocate(ALIAS_CHUNK_ROWS * 12).order(ByteOrder.LITTLE_ENDIAN);
                     if (spill == null) {
                         Path file = Files.createTempFile(directory, ".p1me-aliases-", ".bin");
                         try {
@@ -1072,6 +1139,43 @@ public class RunP1MEMachine extends GhidraScript {
                 totalRows++;
             }
 
+            void writeBinary(FileChannel out) throws IOException {
+                ByteBuffer cnt = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+                cnt.putLong(totalRows).flip();
+                while (cnt.hasRemaining()) out.write(cnt);
+                if (totalRows == 0) return;
+                ByteBuffer outBuf = ByteBuffer.allocate(ALIAS_CHUNK_ROWS * 12).order(ByteOrder.LITTLE_ENDIAN);
+                if (spill != null && spilledRows > 0) {
+                    ByteBuffer spillBuf = ByteBuffer.allocate(ALIAS_CHUNK_ROWS * 12).order(ByteOrder.LITTLE_ENDIAN);
+                    long[] spillFromTo = new long[ALIAS_CHUNK_ROWS];
+                    int[] spillSizes = new int[ALIAS_CHUNK_ROWS];
+                    int chunks = (int) (spilledRows / ALIAS_CHUNK_ROWS);
+                    for (int c = 0; c < chunks; c++) {
+                        readSpilledChunk(c, spillBuf, spillFromTo, spillSizes);
+                        writePackedChunk(out, outBuf, spillFromTo, spillSizes, ALIAS_CHUNK_ROWS);
+                    }
+                }
+                for (int c = 0; c < fullFromTo.size(); c++) {
+                    writePackedChunk(out, outBuf, fullFromTo.get(c), fullSizes.get(c), ALIAS_CHUNK_ROWS);
+                }
+                if (curRows > 0) {
+                    writePackedChunk(out, outBuf, curFromTo, curSizes, curRows);
+                }
+            }
+
+            private static void writePackedChunk(FileChannel out, ByteBuffer buf,
+                    long[] fromTo, int[] sizes, int rows) throws IOException {
+                buf.clear();
+                for (int i = 0; i < rows; i++) {
+                    long ft = fromTo[i];
+                    buf.putInt((int) ft);
+                    buf.putInt((int) (ft >>> 32));
+                    buf.putInt(sizes[i]);
+                }
+                buf.flip();
+                while (buf.hasRemaining()) out.write(buf);
+            }
+
             void writeSpan(FileChannel report, long start, long end, boolean leadingComma) throws IOException {
                 byte[] template = new byte[Utf8JsonWriter.ALIAS_PREFIX.length + 8
                     + Utf8JsonWriter.ALIAS_MIDDLE.length + 8 + Utf8JsonWriter.ALIAS_SIZE.length + 21];
@@ -1084,7 +1188,7 @@ public class RunP1MEMachine extends GhidraScript {
                 System.arraycopy(Utf8JsonWriter.ALIAS_MIDDLE, 0, template, midOff, Utf8JsonWriter.ALIAS_MIDDLE.length);
                 System.arraycopy(Utf8JsonWriter.ALIAS_SIZE, 0, template, sizePrefixOff, Utf8JsonWriter.ALIAS_SIZE.length);
 
-                byte[] out = new byte[256 * 1024];
+                byte[] out = new byte[1024 * 1024];
                 ByteBuffer outBuf = ByteBuffer.wrap(out);
                 byte[] scratch = new byte[20];
                 int outPos = 0;
@@ -1107,7 +1211,7 @@ public class RunP1MEMachine extends GhidraScript {
                         int chunkIdx = (int) (row / ALIAS_CHUNK_ROWS);
                         off = (int) (row % ALIAS_CHUNK_ROWS);
                         if (spillBuf == null) {
-                            spillBuf = ByteBuffer.allocate(ALIAS_CHUNK_ROWS * 12).order(ByteOrder.nativeOrder());
+                            spillBuf = ByteBuffer.allocate(ALIAS_CHUNK_ROWS * 12).order(ByteOrder.LITTLE_ENDIAN);
                             spillFromTo = new long[ALIAS_CHUNK_ROWS];
                             spillSizes = new int[ALIAS_CHUNK_ROWS];
                         }
@@ -2120,8 +2224,19 @@ public class RunP1MEMachine extends GhidraScript {
 
         private static final byte[] COMMA_BYTE = {','};
 
+        void writeBinaryAliases(FileChannel out) throws IOException {
+            closeOpenSegment();
+            sealed = true;
+            aliases.writeBinary(out);
+        }
+
         // Copy or format segments between the destination's array delimiters.
         void writeTo(JsonWriter destination, FileChannel report, int trial) throws IOException {
+            writeTo(destination, report, trial, -1);
+        }
+
+        void writeTo(JsonWriter destination, FileChannel report, int trial,
+                int binaryScenarioIdx) throws IOException {
             closeOpenSegment();
             sealed = true;
             int segStart = trial < 0 ? 0 : (int) trials.get(trial).start;
@@ -2134,7 +2249,15 @@ public class RunP1MEMachine extends GhidraScript {
                     Segment seg = segments.get(s);
                     if (seg.start >= seg.end) continue;
                     if (seg.alias) {
-                        aliases.writeSpan(report, seg.start, seg.end, emitted);
+                        if (binaryScenarioIdx >= 0) {
+                            String marker = (emitted ? "," : "")
+                                + "{\"$p1me_bin_alias\":[" + binaryScenarioIdx
+                                + "," + seg.start + "," + seg.end + "]}";
+                            ByteBuffer mb = ByteBuffer.wrap(marker.getBytes(StandardCharsets.US_ASCII));
+                            while (mb.hasRemaining()) report.write(mb);
+                        } else {
+                            aliases.writeSpan(report, seg.start, seg.end, emitted);
+                        }
                     } else {
                         if (emitted) {
                             ByteBuffer comma = ByteBuffer.wrap(COMMA_BYTE);
@@ -12359,8 +12482,47 @@ public class RunP1MEMachine extends GhidraScript {
     }
 
 
+    private record CachedModel(Path path, long mtimeMillis, long size, String sha256, MachineSpec spec) {}
+    private record CachedImage(Path path, long mtimeMillis, long size, String sha256, byte[] bytes) {}
+    private static CachedModel cachedModel;
+    private static final Map<Path, CachedImage> cachedImages = new HashMap<>();
+
+    private static MachineSpec loadModel(String modelPath, String expectedSha256) throws Exception {
+        Path path = Path.of(modelPath).toAbsolutePath().normalize();
+        BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class);
+        long mtime = attrs.lastModifiedTime().toMillis();
+        long size = attrs.size();
+        CachedModel hit = cachedModel;
+        if (hit != null && hit.path.equals(path) && hit.mtimeMillis == mtime && hit.size == size
+                && hit.sha256.equalsIgnoreCase(expectedSha256)) {
+            return hit.spec;
+        }
+        byte[] modelBytes = Files.readAllBytes(path);
+        String actual = sha256(modelBytes);
+        if (!actual.equalsIgnoreCase(expectedSha256)) {
+            throw new IllegalArgumentException("machine model SHA-256 drift");
+        }
+        MachineSpec spec = GSON.fromJson(
+            new String(modelBytes, StandardCharsets.UTF_8), MachineSpec.class);
+        if (!MODEL_SCHEMA.equals(spec.schema)) {
+            throw new IllegalArgumentException("machine model schema drift");
+        }
+        cachedModel = new CachedModel(path, mtime, size, actual, spec);
+        return spec;
+    }
+
     private byte[] loadImage(ImageDef image, String label) throws Exception {
-        Path path = Path.of(image.path);
+        Path path = Path.of(image.path).toAbsolutePath().normalize();
+        BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class);
+        long mtime = attrs.lastModifiedTime().toMillis();
+        long size = attrs.size();
+        if (size == image.size) {
+            CachedImage hit = cachedImages.get(path);
+            if (hit != null && hit.mtimeMillis == mtime && hit.size == size
+                    && hit.sha256.equalsIgnoreCase(image.sha256)) {
+                return hit.bytes;
+            }
+        }
         byte[] bytes = Files.readAllBytes(path);
         if (bytes.length != image.size) {
             throw new IllegalArgumentException(label + " size drift: " + bytes.length + " != " + image.size);
@@ -12369,6 +12531,7 @@ public class RunP1MEMachine extends GhidraScript {
         if (!actual.equalsIgnoreCase(image.sha256)) {
             throw new IllegalArgumentException(label + " SHA-256 drift: " + actual);
         }
+        cachedImages.put(path, new CachedImage(path, mtime, size, actual, bytes));
         return bytes;
     }
 
@@ -13754,6 +13917,8 @@ public class RunP1MEMachine extends GhidraScript {
         String report;
         String instruction_spool;
         String drcov_path;
+        String binary_skeleton;
+        String binary_rows;
     }
 
     private static final class ReportFile implements Closeable {
@@ -13791,7 +13956,7 @@ public class RunP1MEMachine extends GhidraScript {
     }
 
     private void writeCheckpointReport(JsonWriter writer, FileChannel output,
-            JsonObject checkpointing, Trace trace) throws Exception {
+            JsonObject checkpointing, Trace trace, int binaryScenarioIdx) throws Exception {
         writer.beginObject();
         for (var field : checkpointing.entrySet()) {
             writer.name(field.getKey());
@@ -13806,9 +13971,9 @@ public class RunP1MEMachine extends GhidraScript {
                 for (var item : trial.getAsJsonObject().entrySet())
                     writeObservationField(writer, output, trace, index, item);
                 writer.name("memory_rows");
-                trace.memoryAccesses.writeTo(writer, output, index);
+                trace.memoryAccesses.writeTo(writer, output, index, binaryScenarioIdx);
                 writer.name("event_rows");
-                trace.deviceEvents.writeTo(writer, output, index++);
+                trace.deviceEvents.writeTo(writer, output, index++, binaryScenarioIdx);
                 writer.endObject();
             }
             writer.endArray();
@@ -13817,12 +13982,12 @@ public class RunP1MEMachine extends GhidraScript {
     }
 
     private void writeScenarioReport(JsonWriter writer, FileChannel output, JsonObject report,
-            Scenario scenario, Trace trace, String drcovPath) throws Exception {
+            Scenario scenario, Trace trace, String drcovPath, int binaryScenarioIdx) throws Exception {
         writer.beginObject();
         for (var field : report.entrySet()) {
             if ("checkpointing".equals(field.getKey())) {
                 writer.name(field.getKey());
-                writeCheckpointReport(writer, output, field.getValue().getAsJsonObject(), trace);
+                writeCheckpointReport(writer, output, field.getValue().getAsJsonObject(), trace, binaryScenarioIdx);
             }
             else if ("resolved_run_contract".equals(field.getKey())) {
                 writer.name(field.getKey()).beginObject();
@@ -13836,9 +14001,9 @@ public class RunP1MEMachine extends GhidraScript {
         }
         if (!isRunnerError(report)) {
             writer.name("memory_accesses");
-            trace.memoryAccesses.writeTo(writer, output, -1);
+            trace.memoryAccesses.writeTo(writer, output, -1, binaryScenarioIdx);
             writer.name("device_events");
-            trace.deviceEvents.writeTo(writer, output, -1);
+            trace.deviceEvents.writeTo(writer, output, -1, binaryScenarioIdx);
             if (trace.instructionTraceEnabled) {
                 writer.name("instruction_trace_shortcuts");
                 GSON.toJson(trace.instructionShortcuts, List.class, writer);
@@ -13848,6 +14013,29 @@ public class RunP1MEMachine extends GhidraScript {
         }
         if (drcovPath != null) writer.name("drcov_path").value(drcovPath);
         writer.endObject();
+    }
+
+    private static final byte[] BIN_ROWS_MAGIC = {'P', '1', 'M', 'R', 1, 0, 0, 0};
+
+    private static void writeBinaryRowsHeader(FileChannel out, int scenarioCount) throws IOException {
+        ByteBuffer hdr = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN);
+        hdr.put(BIN_ROWS_MAGIC).putInt(scenarioCount).flip();
+        while (hdr.hasRemaining()) out.write(hdr);
+    }
+
+    private static void writeEmptyBinaryScenario(FileChannel out) throws IOException {
+        ByteBuffer buf = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN);
+        buf.putInt(0).putLong(0L).putLong(0L).flip();
+        while (buf.hasRemaining()) out.write(buf);
+    }
+
+    private static void writeScenarioBinaryRows(FileChannel out, JsonObject report, Trace trace) throws IOException {
+        if (isRunnerError(report)) {
+            writeEmptyBinaryScenario(out);
+            return;
+        }
+        trace.memoryAccesses.writeBinary(out);
+        trace.deviceEvents.writeBinaryAliases(out);
     }
 
     private static boolean isRunnerError(JsonObject report) {
@@ -13889,16 +14077,20 @@ public class RunP1MEMachine extends GhidraScript {
     protected void run() throws Exception {
         String[] args = getScriptArgs();
         String usage = "expected contract JSON and report JSON paths [--instruction-trace]"
-            + " [--report-outputs <staging-plan-json>]";
+            + " [--report-outputs <staging-plan-json>] [--binary-rows <rows-bin>]";
         if (args.length < 2) throw new IllegalArgumentException(usage);
         boolean instructionTraceEnabled = false;
         Path reportOutputsPath = null;
+        Path binaryRowsPath = null;
         for (int i = 2; i < args.length; i++) {
             if ("--instruction-trace".equals(args[i]) && !instructionTraceEnabled)
                 instructionTraceEnabled = true;
             else if ("--report-outputs".equals(args[i]) && reportOutputsPath == null
                     && i + 1 < args.length)
                 reportOutputsPath = Path.of(args[++i]);
+            else if ("--binary-rows".equals(args[i]) && binaryRowsPath == null
+                    && i + 1 < args.length)
+                binaryRowsPath = Path.of(args[++i]);
             else throw new IllegalArgumentException(usage);
         }
         Path contractPath = Path.of(args[0]);
@@ -13932,15 +14124,7 @@ public class RunP1MEMachine extends GhidraScript {
                 throw new IllegalArgumentException("staging plan report count drifted");
         }
 
-        byte[] modelBytes = Files.readAllBytes(Path.of(contract.model_path));
-        if (!sha256(modelBytes).equalsIgnoreCase(contract.model_sha256)) {
-            throw new IllegalArgumentException("machine model SHA-256 drift");
-        }
-        MachineSpec machineSpec = GSON.fromJson(
-            new String(modelBytes, StandardCharsets.UTF_8), MachineSpec.class);
-        if (!MODEL_SCHEMA.equals(machineSpec.schema)) {
-            throw new IllegalArgumentException("machine model schema drift");
-        }
+        MachineSpec machineSpec = loadModel(contract.model_path, contract.model_sha256);
         boolean productSupported = machineSpec.products.stream()
             .anyMatch(product -> product.product_id.equals(contract.target.mcu));
         if (!productSupported) {
@@ -13962,10 +14146,17 @@ public class RunP1MEMachine extends GhidraScript {
         boolean passed = true;
         Files.createDirectories(reportPath.getParent());
         Path partialReport = Files.createTempFile(reportPath.getParent(), ".p1me-batch-", ".json");
+        FileChannel batchBinRows = null;
+        if (reportOutputs == null && binaryRowsPath != null) {
+            Files.createDirectories(binaryRowsPath.toAbsolutePath().getParent());
+            batchBinRows = FileChannel.open(binaryRowsPath, StandardOpenOption.WRITE,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            writeBinaryRowsHeader(batchBinRows, contract.scenarios.size());
+        }
         try {
             try (ReportFile batch = new ReportFile(partialReport)) {
                 JsonWriter writer = batch.writer;
-                if (reportOutputs == null) writer.setIndent("  ");
+                if (reportOutputs == null && batchBinRows == null) writer.setIndent("  ");
                 writer.beginObject();
                 writer.name("schema").value(reportOutputs == null
                     ? "rh850-p1me-machine-batch-report-v1"
@@ -14006,7 +14197,9 @@ public class RunP1MEMachine extends GhidraScript {
                         boolean scenarioPassed = report.get("passed").getAsBoolean();
                         passed &= scenarioPassed;
                         if (reportOutputs == null) {
-                            writeScenarioReport(writer, batch.channel, report, scenario, trace, null);
+                            if (batchBinRows != null) writeScenarioBinaryRows(batchBinRows, report, trace);
+                            writeScenarioReport(writer, batch.channel, report, scenario, trace, null,
+                                batchBinRows != null ? index : -1);
                         }
                         else {
                             ScenarioReportOutput paths = reportOutputs[index];
@@ -14018,13 +14211,30 @@ public class RunP1MEMachine extends GhidraScript {
                             try {
                                 try (ReportFile staged = new ReportFile(stagedPath)) {
                                     writeScenarioReport(staged.writer, staged.channel, report,
-                                        scenario, trace, paths.drcov_path);
+                                        scenario, trace, paths.drcov_path, -1);
                                     staged.finish();
                                 }
                                 Files.move(stagedPath, finalReport,
                                     java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                             } finally {
                                 Files.deleteIfExists(stagedPath);
+                            }
+                            if (paths.binary_skeleton != null && paths.binary_rows != null) {
+                                Path binPath = Path.of(paths.binary_rows);
+                                Path skelPath = Path.of(paths.binary_skeleton);
+                                Files.createDirectories(binPath.toAbsolutePath().getParent());
+                                Files.createDirectories(skelPath.toAbsolutePath().getParent());
+                                try (FileChannel sidecar = FileChannel.open(binPath,
+                                        StandardOpenOption.WRITE, StandardOpenOption.CREATE,
+                                        StandardOpenOption.TRUNCATE_EXISTING)) {
+                                    writeBinaryRowsHeader(sidecar, 1);
+                                    writeScenarioBinaryRows(sidecar, report, trace);
+                                }
+                                try (ReportFile skel = new ReportFile(skelPath)) {
+                                    writeScenarioReport(skel.writer, skel.channel, report,
+                                        scenario, trace, paths.drcov_path, 0);
+                                    skel.finish();
+                                }
                             }
                             if (paths.instruction_spool != null) {
                                 writeInstructionSpool(Path.of(paths.instruction_spool), trace);
@@ -14043,9 +14253,14 @@ public class RunP1MEMachine extends GhidraScript {
                 writer.endObject();
                 batch.finish();
             }
+            if (batchBinRows != null) {
+                batchBinRows.close();
+                batchBinRows = null;
+            }
             Files.move(partialReport, reportPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         }
         finally {
+            if (batchBinRows != null) batchBinRows.close();
             Files.deleteIfExists(partialReport);
         }
         println("P1ME_MACHINE_REPORT=" + reportPath);

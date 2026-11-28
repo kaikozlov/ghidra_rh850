@@ -281,9 +281,12 @@ reporting. Checkpoint restore is reported separately as `restore_nanoseconds`;
 neither trial timer includes final JSON serialization.
 
 Memory and device-event rows are captured by default. Memory accesses and
-`alias-write` events are recorded in compact binary chunks and formatted directly
-to the report on export (spilling binary chunks only past 1,048,576 rows); other
-device-event rows spill to disk after their first 64 KiB. Set `"capture_rows": false`
+`alias-write` events are recorded in compact binary chunks (spilling binary
+chunks only past 1,048,576 rows); disk `.report.json` files format them straight
+to JSON on export, while Python API callers hydrate them directly from a binary
+row sidecar (decoded via an on-demand CPython C helper in
+`build/cache/p1me-binrows` with pure-Python fallback). Other device-event rows
+spill to disk after their first 64 KiB. Set `"capture_rows": false`
 at the scenario or trial level to omit rows while retaining checks, faults, and
 any requested instruction trace.
 Alternatively, set `capture_event_kinds` (top level or per trial) to retain all
