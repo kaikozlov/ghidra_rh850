@@ -73,7 +73,7 @@ final class P1MENativeBodyCache {
     private boolean running, stopped, limitReported;
     private long failureCount;
     private long built;
-    private volatile boolean closing, compilerDisabled;
+    private volatile boolean closing, compilerDisabled, startNeeded;
     private volatile Process activeCompiler;
     private int emptyBuilds;
 
@@ -141,18 +141,27 @@ final class P1MENativeBodyCache {
         if (body.function != null) return body;
         if (compilerDisabled) return body;
         pending.addLast(new Job(body, code));
-        if (!running) {
-            running = true;
-            try {
-                Thread.ofVirtual().name("p1me-native-compiler").inheritInheritableThreadLocals(false).start(this::drain);
-            }
-            catch (RuntimeException | LinkageError e) {
-                stop(e);
-                return null;
-            }
-        }
-        else notifyAll();
+        if (running) notifyAll();
+        else startNeeded = true;
         return body;
+    }
+
+    // The caller can register a whole observed chain before launching a cold worker.
+    void startPending() {
+        if (startNeeded) startWorker();
+    }
+
+    private synchronized void startWorker() {
+        if (!startNeeded) return;
+        startNeeded = false;
+        if (stopped || closing || compilerDisabled) return;
+        running = true;
+        try {
+            Thread.ofVirtual().name("p1me-native-compiler").inheritInheritableThreadLocals(false).start(this::drain);
+        }
+        catch (RuntimeException | LinkageError e) {
+            stop(e);
+        }
     }
 
     synchronized void failure(String stage, String detail) {

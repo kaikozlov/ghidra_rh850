@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Resolve registered analysis-target metadata from data/analysis_targets.json."""
 from __future__ import annotations
-import argparse, json
+
+import argparse
+import json
+import os
+import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -61,12 +65,34 @@ def verified_file(name: str | None, field: str) -> Path:
         raise ValueError(f"target {resolved} {field} identity drift")
     return p
 
+def _write_wrapper_settings(name: str, row: dict) -> None:
+    for field in ("project_name", "program_name", "snapshot_dir", "work_dir"):
+        if row.get(field) is None:
+            raise SystemExit(f"target {name} has no field {field}")
+    work_dir = os.environ.get("GHIDRA_PROJECT") or REPO / row["work_dir"]
+    daemon_max_heap = row.get("daemon_max_heap")
+    settings = (
+        row["project_name"],
+        row["program_name"],
+        (REPO / row["snapshot_dir"]).expanduser().resolve(),
+        Path(work_dir).expanduser().resolve(),
+        (REPO / "projects").resolve(),
+        daemon_max_heap if daemon_max_heap is not None else "",
+    )
+    # NUL framing keeps spaces and shell syntax as data, including in project paths.
+    fields = [os.fsencode(str(value)) for value in settings]
+    if any(b"\0" in field for field in fields):
+        raise SystemExit(f"target {name} has an invalid NUL in its wrapper settings")
+    sys.stdout.buffer.write(b"\0".join(fields) + b"\0")
+
+
 def main() -> int:
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("target", nargs="?")
     ap.add_argument("--list", action="store_true", help="list configured analysis targets")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--field")
+    ap.add_argument("--wrapper-settings", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--analyzer-headless-args", choices=("pre", "post"))
     args=ap.parse_args()
     if args.list:
@@ -83,6 +109,9 @@ def main() -> int:
             print(*headless_args, sep="\n")
         return 0
     name,row=target(args.target)
+    if args.wrapper_settings:
+        _write_wrapper_settings(name, row)
+        return 0
     if args.field:
         value=row.get(args.field)
         if value is None: raise SystemExit(f"target {name} has no field {args.field}")

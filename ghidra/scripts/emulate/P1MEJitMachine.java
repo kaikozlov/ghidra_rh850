@@ -292,7 +292,7 @@ public final class P1MEJitMachine extends PcodeEmulator {
         NativeBinding blockBinding;
         Site[] blockMembers;
         int blockSelfEdge = -1;
-        boolean blockAttempted;
+        boolean blockAttempted, coldLoop;
         NativeGroup group;
         int groupOffset;
         int blockOffset;
@@ -991,16 +991,23 @@ public final class P1MEJitMachine extends PcodeEmulator {
                 }
             }
             boolean selfLoop = bt.selfEdge >= 0;
-            if (selfLoop) {
-                code.append("uint32_t max_iters=ctx->block_budget/").append(k).append("u;\n");
+            boolean indirectLoop = bt.insts.get(k - 1).indirect;
+            boolean loop = selfLoop || indirectLoop;
+            if (indirectLoop) {
+                code.append("const int self_edge=indirect_self_edge(ctx,a,").append(k).append("u);\n");
+            }
+            if (loop) {
+                code.append("uint32_t max_iters=")
+                    .append(indirectLoop ? "self_edge<0?1u:" : "")
+                    .append("ctx->block_budget/").append(k).append("u;\n");
                 if (totalBus > 0) {
                     code.append("if(__builtin_expect(ctx->retire_flags&(LOG_READ|LOG_WRITE),0)){")
-                        .append("uint32_t avail=MAX_BUS_LOG>ctx->bus_log_count?(MAX_BUS_LOG-ctx->bus_log_count)/")
+                        .append("uint32_t avail=ctx->bus_log_limit>ctx->bus_log_count?(ctx->bus_log_limit-ctx->bus_log_count)/")
                         .append(totalBus).append("u:0;if(!avail)return GUEST_BLOCK_FLUSH;")
                         .append("if(avail<max_iters)max_iters=avail;}\n");
                 }
                 if (totalStores > 0) {
-                    code.append("if(__builtin_expect((ctx->retire_flags&MARK_WRITE)&&!(ctx->retire_flags&LOG_WRITE),0)){")
+                    code.append("if(__builtin_expect(ctx->retire_flags&MARK_WRITE,0)){")
                         .append("uint32_t wc=(uint32_t)ctx->words[CTL_WRITE_COUNT];")
                         .append("uint32_t avail=MAX_WRITE_MISSES>wc?(MAX_WRITE_MISSES-wc)/")
                         .append(totalStores).append("u:0;if(!avail)return GUEST_BLOCK_FLUSH;")
@@ -1008,7 +1015,7 @@ public final class P1MEJitMachine extends PcodeEmulator {
                 }
                 code.append("uint32_t iters=0;\nfor(;;){\n");
             }
-            String itersBase = selfLoop ? ("iters*" + k + "u") : "0u";
+            String itersBase = loop ? ("iters*" + k + "u") : "0u";
             String edge = "0";
             for (int j = 0; j < k; j++) {
                 BlockInst inst = bt.insts.get(j);
@@ -1020,7 +1027,9 @@ public final class P1MEJitMachine extends PcodeEmulator {
                     String x = blockInput(bt.slots, bt.promoted, j, o.left);
                     String y = blockInput(bt.slots, bt.promoted, j, o.right);
                     if (inst.indirect && i == inst.ops.size() - 1) {
-                        code.append("int return_edge=indirect_edge(ctx,a,").append(x).append(");")
+                        code.append("uint64_t target=").append(x).append(";\n")
+                            .append("int return_edge=self_edge>=0&&target==base_pc?")
+                            .append("self_edge:indirect_edge(ctx,a,target);")
                             .append("if(return_edge<0){").append(flush)
                             .append("ctx->block_retired=").append(itersBase).append('+').append(j)
                             .append("u;ctx->block_exit_idx=").append(j).append("u;return -1;}\n");
@@ -1084,10 +1093,10 @@ public final class P1MEJitMachine extends PcodeEmulator {
                     if (o.out < 0 || o.left == null) return null;
                     Slot out = bt.slots.get(o.out);
                     int inputSize = bt.slots.get(o.left.slot).size;
-                    String expr = aluExpr(o.opcode, x, y, inputSize, out.size,
-                        o.right == null ? 0 : bt.slots.get(o.right.slot).size);
-                    if (expr == null) return null;
+                    int rightSize = o.right == null ? 0 : bt.slots.get(o.right.slot).size;
                     String vname = "v" + j + "_" + i;
+                    String expr = aluExpr(o.opcode, x, y, inputSize, out.size, rightSize);
+                    if (expr == null) return null;
                     code.append("uint64_t ").append(vname).append('=').append(narrow(expr, out.size)).append(";\n");
                     if (!o.deadWrite) {
                         StringBuilder target = (inst.indirect || i < inst.bus) ? pending : code;
@@ -1107,10 +1116,12 @@ public final class P1MEJitMachine extends PcodeEmulator {
                         .append(",ctx->m!=NULL);\n");
                 }
             }
-            if (selfLoop) {
-                code.append("int blk_edge=").append(edge).append(";\n")
-                    .append("if(blk_edge==").append(bt.selfEdge).append("){\n")
-                    .append("if(++iters<max_iters&&((iters&63u)!=0||!suspended(ctx)))continue;\n")
+            if (loop) {
+                code.append("int blk_edge=").append(edge).append(";\nif(blk_edge==")
+                    .append(indirectLoop ? "self_edge" : Integer.toString(bt.selfEdge)).append("){\n")
+                    // An ordinary indirect edge passed through resolve, which polls on every edge.
+                    .append(indirectLoop ? "if(++iters<max_iters&&!suspended(ctx))continue;\n"
+                        : "if(++iters<max_iters&&((iters&63u)!=0||!suspended(ctx)))continue;\n")
                     .append(flush).append("ctx->block_retired=iters*").append(k)
                     .append("u;return GUEST_BLOCK_YIELD;\n}\n")
                     .append(flush).append("ctx->block_retired=(iters+1u)*").append(k)
@@ -2329,7 +2340,7 @@ public final class P1MEJitMachine extends PcodeEmulator {
         private static final int CTL_MISS_ADDRESS = CTL_PARTIAL_SITE + 1, CTL_MISS_TRANSFER = CTL_MISS_ADDRESS + 1;
         // The shared history uses a fixed start cursor for the whole graph batch.
         private static final int MISS_STACK = 128, NATIVE_LIMIT = 65536, MAX_STACK_WORDS = 32;
-        private static final int MAX_WRITE_MISSES = 4096, MAX_BUS_LOG = 4096,
+        private static final int MAX_WRITE_MISSES = 4096, MAX_BUS_LOG = 65536,
             MAX_TRACE_LOG = 4096, MAX_EXEC_DIRTY = 4096;
         private static final int CTL_RETIRE_FLAGS = CTL_MISS_TRANSFER + 1;
         private static final int CTL_STORED = CTL_RETIRE_FLAGS + 1, CTL_WRITE_LOST = CTL_STORED + 1;
@@ -2343,7 +2354,8 @@ public final class P1MEJitMachine extends PcodeEmulator {
         private static final int CTL_CACHE_WOFF = CTL_CACHE_WHI + 1, CTL_CACHE_MOFF = CTL_CACHE_WOFF + 1;
         private static final int CTL_CACHE_WINFO = CTL_CACHE_MOFF + 1;
         private static final int CTL_BUS_LOG_COUNT = CTL_CACHE_WINFO + 1;
-        private static final int CTL_TRACE_LOG_COUNT = CTL_BUS_LOG_COUNT + 1;
+        private static final int CTL_BUS_LOG_LIMIT = CTL_BUS_LOG_COUNT + 1;
+        private static final int CTL_TRACE_LOG_COUNT = CTL_BUS_LOG_LIMIT + 1;
         private static final int CTL_EXEC_DIRTY_COUNT = CTL_TRACE_LOG_COUNT + 1;
         private static final int CTL_NEXT_LOC = CTL_EXEC_DIRTY_COUNT + 1;
         private static final int CTL_FETCH_LO1 = CTL_NEXT_LOC + 1, CTL_FETCH_HI1 = CTL_FETCH_LO1 + 1;
@@ -2362,6 +2374,11 @@ public final class P1MEJitMachine extends PcodeEmulator {
         final long[] nativeTraceLog = new long[MAX_TRACE_LOG];
         final MemorySegment traceLogSegment = MemorySegment.ofArray(nativeTraceLog);
         final DataWindow[] boundWindows = new DataWindow[WINDOWS_PER_KIND * 2];
+        final String[] boundWindowEvidences = new String[WINDOWS_PER_KIND * 2];
+        final long[] boundMirrorDeltas = new long[WINDOWS_PER_KIND * 2];
+        final int[] nativeLayoutIds = new int[WINDOWS_PER_KIND * 2 * 32];
+        String cachedBusInitiator;
+        boolean layoutCacheDirty = true;
         NativeGroup nativeGroup;
         boolean apertureDirty = true;
 
@@ -2398,6 +2415,7 @@ public final class P1MEJitMachine extends PcodeEmulator {
             if (!apertureDirty && apertureCodeCoverage == backend.codeCoverage) return;
             apertureCodeCoverage = backend.codeCoverage;
             apertureDirty = false;
+            layoutCacheDirty = true;
             nativeCtl[CTL_CACHE_VALID] = 0;
             int count = 0;
             for (int kind = 0; kind < 2; kind++) {
@@ -2453,6 +2471,8 @@ public final class P1MEJitMachine extends PcodeEmulator {
                     nativeCtl[row + 3] = primaryOffset;
                     nativeCtl[row + 4] = mirrorOffset;
                     boundWindows[count] = window;
+                    boundWindowEvidences[count] = window.region.evidence;
+                    boundMirrorDeltas[count] = window.mirrorDelta;
                     count++;
                 }
                 if (kind == 0) nativeCtl[CTL_READS] = count;
@@ -2476,8 +2496,10 @@ public final class P1MEJitMachine extends PcodeEmulator {
             int start = retired;
             int busRefills = 0, prelinkRefills = 0, fetchRefills = 0;
             for (;;) {
+                long remainingMem = callbacks.model.trace.remainingMemoryRows();
+                if (remainingMem > 0 && remainingMem <= MAX_STACK_WORDS) break;
                 bindApertures();
-                retired += invokeNative(bank, site, entry, retired, limit, batchBaseTick);
+                retired += invokeNative(bank, site, entry, retired, limit, batchBaseTick, remainingMem);
                 long exit = nativeCtl[CTL_EXIT];
                 if (exit == EXIT_FLUSH) {
                     if (retired >= limit || suspended()) break;
@@ -2525,11 +2547,13 @@ public final class P1MEJitMachine extends PcodeEmulator {
             return retired - start;
         }
 
-        private int invokeNative(NativeGroup bank, Site site, int entry, int retired, int limit, long batchBaseTick) {
+        private int invokeNative(NativeGroup bank, Site site, int entry, int retired, int limit,
+                long batchBaseTick, long remainingMem) {
             var model = callbacks.model;
             var trace = model.trace;
             int flags = trace.nativeRetirementFlags();
             nativeCtl[CTL_RETIRE_FLAGS] = flags;
+            nativeCtl[CTL_BUS_LOG_LIMIT] = remainingMem > 0 ? Math.min(MAX_BUS_LOG, remainingMem) : MAX_BUS_LOG;
             MemorySegment written = (flags & (RunP1MEMachine.Trace.NATIVE_MARK | RunP1MEMachine.Trace.NATIVE_COVER)) != 0
                 ? trace.nativeWrittenBytes() : MemorySegment.NULL;
             boolean recordMeta = trace.recordsInstructionMetadata();
@@ -2574,34 +2598,25 @@ public final class P1MEJitMachine extends PcodeEmulator {
             }
             int busCount = (int) nativeCtl[CTL_BUS_LOG_COUNT];
             if (busCount != 0) {
-                for (int i = 0; i < busCount; i++) {
-                    long w0 = nativeBusLog[2 * i];
-                    long w1 = nativeBusLog[2 * i + 1];
-                    long addr = w0 & 0xffff_ffffL;
-                    int size = (int) ((w0 >>> 32) & 0xff);
-                    int winIdx = (int) ((w0 >>> 40) & 0xff);
-                    boolean isWrite = ((w0 >>> 48) & 1L) != 0;
-                    boolean isMirror = ((w0 >>> 49) & 1L) != 0;
-                    long pc = w1 & 0xffff_ffffL;
-                    long tick = callBaseTick + (w1 >>> 32);
-                    DataWindow win = boundWindows[winIdx];
-                    String evidence = win.region.evidence;
-                    if (isWrite) {
-                        if (trace.markBusWrite(addr, size))
-                            trace.addBusAccessAt("write", pc, tick, addr, size, evidence);
-                        if (isMirror) trace.aliasWrite(addr, addr + win.mirrorDelta, size);
-                    } else {
-                        if (trace.retainsRead())
-                            trace.addBusAccessAt("read", pc, tick, addr, size, evidence);
+                boolean recordMem = (flags & RunP1MEMachine.Trace.NATIVE_LOG_READ) != 0;
+                boolean recordAliases = trace.spoolsAlias();
+                if (recordMem) {
+                    if (layoutCacheDirty || !Objects.equals(cachedBusInitiator, trace.busInitiator)) {
+                        Arrays.fill(nativeLayoutIds, -1);
+                        cachedBusInitiator = trace.busInitiator;
+                        layoutCacheDirty = false;
                     }
+                    trace.memoryAccesses.appendNativeBus(nativeBusLog, busCount, callBaseTick,
+                        boundWindowEvidences, nativeLayoutIds, trace.busInitiator);
+                }
+                if (recordAliases) {
+                    trace.deviceEvents.appendNativeAliases(nativeBusLog, busCount, boundMirrorDeltas);
                 }
             }
             if (nativeCtl[CTL_STORED] != 0) {
                 model.discardBusStore = false;
-                if ((flags & RunP1MEMachine.Trace.NATIVE_LOG_WRITE) == 0) {
-                    trace.finishNativeWrites(nativeCtl[CTL_ALIASES], nativeCtl[CTL_WRITE_LOST] != 0,
-                        nativeCtl, CTL_WRITE_MISSES, (int) nativeCtl[CTL_WRITE_COUNT]);
-                }
+                trace.finishNativeWrites(nativeCtl[CTL_ALIASES], nativeCtl[CTL_WRITE_LOST] != 0,
+                    nativeCtl, CTL_WRITE_MISSES, (int) nativeCtl[CTL_WRITE_COUNT]);
             }
             for (int i = 0; i < SYNC_OPS.length; i++) {
                 long count = nativeCtl[CTL_SYNC + i];
@@ -4211,9 +4226,14 @@ public final class P1MEJitMachine extends PcodeEmulator {
             Plan plan = activeDecoder.prefetchPlan(byteCounterSpace.getAddress(pc), context);
             if (plan == null) return 0;
             Site s = bindPlanSite(plan, context);
-            if (s == null || s.nativeBinding.body.function == null) return 0;
+            if (s == null || s.nativeBinding.body.function == null) {
+                NativeSite.CACHE.startPending();
+                return 0;
+            }
             if (bank.entry(s) < 0) return 0;
-            return 1 + prelinkSuccessors(bank, activeDecoder, s, context, budget - 1);
+            int added = prelinkSuccessors(bank, activeDecoder, s, context, budget - 1);
+            NativeSite.CACHE.startPending();
+            return 1 + added;
         }
 
         private int batchTemplates(Decoder activeDecoder, Plan first, RegisterValue context,
@@ -4231,6 +4251,37 @@ public final class P1MEJitMachine extends PcodeEmulator {
 
         private static final int MAX_BLOCK_LEN = 16;
 
+        /** Queue the observed loop together, including a block only when the entire loop can fuse. */
+        private boolean primeNativeLoop(Decoder activeDecoder, Site head, RegisterValue context, StopIndex stops) {
+            Site[] chain = head.blockEligible() && !head.blockAttempted ? new Site[MAX_BLOCK_LEN] : null;
+            int totalWidth = 0;
+            Site cur = head;
+            for (int i = 0; i < MAX_BLOCK_LEN; i++) {
+                totalWidth += cur.width;
+                if (totalWidth > 255 || cur.fetchRegion != head.fetchRegion ||
+                        !fetchMpu.covers(cur.pc, cur.width) || stops.contains(cur.pc)) return false;
+                if (!cur.blockEligible()) chain = null;
+                if (chain != null) chain[i] = cur;
+                if (cur.node.indirect) return false;
+                int edge = cur.nextAddress.equals(head.plan.address) ? 0
+                    : cur.takenAddress.equals(head.plan.address) ? 1 : -1;
+                if (edge >= 0) {
+                    if (i != 0 && chain != null) registerBlock(head, Arrays.copyOf(chain, i + 1), edge);
+                    return true;
+                }
+                if (i + 1 == MAX_BLOCK_LEN || !cur.takenAddress.equals(cur.nextAddress) ||
+                        cur.nextAddress.getOffset() != cur.pc + cur.width) return false;
+                Address next = cur.nextAddress;
+                if (stops.contains(next.getOffset()) || !fetchMpu.covers(next.getOffset(), 2)) return false;
+                Plan plan = activeDecoder.peekPlan(next, context);
+                if (plan == null || plan.contextCommits || !fetchMpu.covers(next.getOffset(), plan.encoding.length) ||
+                        !activeDecoder.memory.matches(plan, next)) return false;
+                cur = bindPlanSite(plan, context);
+                if (cur == null) return false;
+            }
+            return false;
+        }
+
         private void tryInstallBlock(NativeGroup bank, Site head) {
             if (head == null || !head.blockEligible()) return;
             int headLoc = bank.location(head.pc);
@@ -4239,11 +4290,22 @@ public final class P1MEJitMachine extends PcodeEmulator {
                     (bank.index[headLoc] & ~NativeGroup.STOP_BIT) == head.blockOffset) return;
             if (head.blockBinding != null) {
                 if (head.blockBinding.body.function == null) return;
+                boolean valid = true;
                 for (Site m : head.blockMembers) {
-                    if (bank.entry(m) < 0) return;
+                    if (m.plan.site != m) {
+                        valid = false;
+                        break;
+                    }
                 }
-                bank.installBlock(head.blockMembers, head.blockSelfEdge, head.blockBinding);
-                return;
+                if (valid) {
+                    // Only the regular prelink may register members in a new bank epoch.
+                    bank.installBlock(head.blockMembers, head.blockSelfEdge, head.blockBinding);
+                    return;
+                }
+                head.blockBinding = null;
+                head.blockMembers = null;
+                head.blockSelfEdge = -1;
+                head.blockAttempted = false;
             }
             if (head.blockAttempted) return;
             Site[] buf = new Site[MAX_BLOCK_LEN];
@@ -4278,36 +4340,51 @@ public final class P1MEJitMachine extends PcodeEmulator {
                 if (tail.nextAddress.getOffset() == head.pc) selfEdge = 0;
                 else if (tail.takenAddress.getOffset() == head.pc) selfEdge = 1;
             }
+            if (registerBlock(head, chain, selfEdge)) bank.installBlock(chain, selfEdge, head.blockBinding);
+        }
+
+        private boolean registerBlock(Site head, Site[] chain, int selfEdge) {
             NativeBinding binding = Site.bindBlock(chain, selfEdge, bigEndian);
-            if (binding == null) return;
+            if (binding == null) return false;
+            head.blockAttempted = true;
             head.blockBinding = binding;
             head.blockMembers = chain;
             head.blockSelfEdge = selfEdge;
-            if (binding.body.function != null) {
-                bank.installBlock(chain, selfEdge, binding);
-            }
+            return true;
         }
 
         private void tryInstallBlocksAround(NativeGroup bank, Site root) {
             tryInstallBlock(bank, root);
-            // Also promote immediate branch targets (e.g. loop head reached after prologue).
-            for (Address target : new Address[] { root.nextAddress, root.takenAddress }) {
-                if (target == null) continue;
-                int loc = bank.location(target.getOffset());
-                if (loc < 0) continue;
-                int pos = bank.index[loc];
-                if (pos <= 0) continue;
-                int ord = (int) (bank.code[pos + 2] & 0xff_ffffL);
-                if (ord >= 0 && ord < bank.count) tryInstallBlock(bank, bank.members[ord]);
-            }
+            // A self-loop already owns its fall-through; compiling its suffix is redundant.
+            if (root.blockSelfEdge >= 0) return;
+            tryInstallBlockAt(bank, root.nextAddress);
+            if (!Objects.equals(root.nextAddress, root.takenAddress)) tryInstallBlockAt(bank, root.takenAddress);
+        }
+
+        private void tryInstallBlockAt(NativeGroup bank, Address target) {
+            if (target == null) return;
+            int loc = bank.location(target.getOffset());
+            if (loc < 0) return;
+            int pos = bank.index[loc];
+            if (pos <= 0) return;
+            int ord = (int) (bank.code[pos + 2] & 0xff_ffffL);
+            if (ord < bank.count) tryInstallBlock(bank, bank.members[ord]);
         }
 
         private int runNativeSites(Decoder activeDecoder, Site site, RegisterValue context,
                 int limit, StopIndex stops) {
             MachineStatePiece memory = activeDecoder.memory.backingPiece;
             var trace = callbacks.model.trace;
+            long remainingMem = trace.remainingMemoryRows();
+            if (remainingMem > 0 && remainingMem <= MAX_STACK_WORDS) return 0;
             if (site.nativeBinding.body.function == null) {
-                if (++site.plan.templateHits == 32) {
+                int hits = ++site.plan.templateHits;
+                if (hits == 1) {
+                    if (!suspended()) site.coldLoop = primeNativeLoop(activeDecoder, site, context, stops);
+                    NativeSite.CACHE.startPending();
+                }
+                else if (hits == (site.coldLoop ? 4 : 32) && !suspended()) {
+                    // An observed backedge can wait sooner than an isolated pending site.
                     NativeSite.CACHE.awaitReady(site.nativeBinding.body, 500_000_000L);
                 }
                 if (site.nativeBinding.body.function == null) return 0;
@@ -4321,6 +4398,7 @@ public final class P1MEJitMachine extends PcodeEmulator {
             fetchMpu2.clear();
             prelinkSuccessors(bank, activeDecoder, site, context, 32);
             tryInstallBlocksAround(bank, site);
+            NativeSite.CACHE.startPending();
             readMpu.clear();
             writeMpu.clear();
             beginDataWindows(memory);

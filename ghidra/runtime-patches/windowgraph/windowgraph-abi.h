@@ -37,17 +37,19 @@ enum { CTL_LAST, CTL_EDGE, CTL_EXIT, CTL_READS, CTL_COUNT, CTL_MODE,
     CTL_CACHE_VALID = CTL_RECENT + 16,
     CTL_CACHE_RLO, CTL_CACHE_RHI, CTL_CACHE_ROFF, CTL_CACHE_RINFO,
     CTL_CACHE_WLO, CTL_CACHE_WHI, CTL_CACHE_WOFF, CTL_CACHE_MOFF, CTL_CACHE_WINFO,
-    CTL_BUS_LOG_COUNT, CTL_TRACE_LOG_COUNT, CTL_EXEC_DIRTY_COUNT, CTL_NEXT_LOC,
+    CTL_BUS_LOG_COUNT, CTL_BUS_LOG_LIMIT, CTL_TRACE_LOG_COUNT, CTL_EXEC_DIRTY_COUNT, CTL_NEXT_LOC,
     CTL_FETCH_LO1, CTL_FETCH_HI1, CTL_REGION_COUNT, CTL_REGIONS,
     CTL_WRITE_MISSES = CTL_REGIONS + 12 };
-_Static_assert(CTL_WRITE_MISSES == 108, "CTL_WRITE_MISSES mismatch");
+_Static_assert(CTL_WRITE_MISSES == 109, "CTL_WRITE_MISSES mismatch");
 enum { EXIT_BUDGET, EXIT_BUS, EXIT_INDIRECT, EXIT_SUSPEND, EXIT_EDGE, EXIT_UNBOUND,
     EXIT_STOP, EXIT_FETCH, EXIT_CONTROL, EXIT_FLUSH };
 enum { GUEST_CONTROL = 2, GUEST_DYNAMIC = 3, GUEST_BUS_MISS = -3,
     GUEST_BLOCK_YIELD = -4, GUEST_BLOCK_FLUSH = -5 };
 enum { HEADER = 4, MAX_WINDOWS = 8, MAX_RETIRED = 65536, MAX_STACK_WORDS = 32,
-    MAX_WRITE_MISSES = 4096, MAX_BUS_LOG = 4096, MAX_TRACE_LOG = 4096, MAX_EXEC_DIRTY = 4096,
+    MAX_WRITE_MISSES = 4096, MAX_BUS_LOG = 65536, MAX_TRACE_LOG = 4096, MAX_EXEC_DIRTY = 4096,
     RECENT_COUNT = 16, STACK_RAM = 256, MISS_STACK = 128, MODE_CHECKED_DESCRIPTORS = 512 };
+/* The location field is followed by the flow and stop bits in a site's info word. */
+enum { LOC_SHIFT = 40, LOC_MASK = (1u << 22) - 1, LOC_FLOW = 1u << 22 };
 enum { COUNT_ALIAS = 2, MARK_WRITE = 4, CHECK_WRITE = 8, COUNT_SYNC = 16,
     LOG_READ = 32, LOG_WRITE = 64, LOG_TRACE = 128 };
 struct ctx {
@@ -74,6 +76,7 @@ struct ctx {
     uint32_t block_exit_idx;
     uint64_t *bus_log;
     uint32_t bus_log_count;
+    uint32_t bus_log_limit;
 };
 
 /* A bank contains one decoder context across executable regions. A target is usable only
@@ -93,6 +96,17 @@ static inline int indirect_edge(struct ctx *s, const uint64_t *args, uint64_t ta
         }
     }
     return -1;
+}
+
+/* The runner already admitted this block's fetch span. Reuse that admission only
+   for the same active block and context, and only while the guest targets its head. */
+static inline int indirect_self_edge(const struct ctx *s, const uint64_t *args, unsigned k) {
+    const uint64_t *op = args - (HEADER + 2 + k);
+    unsigned key = (unsigned)(op[2] >> LOC_SHIFT);
+    if (!(key & LOC_FLOW)) return -1;
+    unsigned loc = key & LOC_MASK;
+    int32_t pos = s->index[loc];
+    return pos > 0 && s->code + pos == op ? GUEST_DYNAMIC + (int)loc : -1;
 }
 
 static __attribute__((noinline)) int window_find(struct ctx *s, uint64_t a, int n, int store, int stack) {
@@ -195,9 +209,8 @@ static inline void retire_store_win(struct ctx *s, uint64_t addr, unsigned width
     uint64_t *ctl = s->words;
     unsigned flags = s->retire_flags;
     ctl[CTL_STORED] = 1;
-    if (__builtin_expect(flags & LOG_WRITE, 0)) {
+    if (__builtin_expect((flags & LOG_WRITE) && (mirror || (flags & LOG_READ)), 0)) {
         log_bus(s, addr, width, win, 1, mirror);
-        return;
     }
     if (mirror && (flags & COUNT_ALIAS)) ++ctl[CTL_ALIASES];
     if (!(flags & (MARK_WRITE | CHECK_WRITE))) return;

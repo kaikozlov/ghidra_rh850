@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 
@@ -38,13 +39,61 @@ META_FILES = (
     ROOT / "tools" / "testing" / "processor" / "build_v850_arithmetic_reference_templates.py",
 )
 
+# Hash the runtime sources as concatenated bytes, in this order. The installer
+# publishes this digest; warm cache checks must use exactly the same inputs.
+P1ME_RUNTIME_SOURCES = (
+    "ghidra/runtime-patches/build_coherent_slab.sh",
+    "ghidra/runtime-patches/ghidra-12.2-coherent-slab.patch",
+    "ghidra/runtime-patches/build_windowgraph_runner.sh",
+    "ghidra/runtime-patches/windowgraph/windowgraph-abi.h",
+    "ghidra/runtime-patches/windowgraph/windowgraph-runner.c",
+    "tools/lib/ghidra_p1me_runtime.sh",
+)
+
+
+def _sha256_joined(paths: Iterable[Path]) -> str:
+    digest = hashlib.sha256()
+    for path in paths:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return _sha256_joined((path,))
+
+
+def _p1me_runtime_source_sha256() -> str:
+    return _sha256_joined(ROOT / relative for relative in P1ME_RUNTIME_SOURCES)
+
+
+def _check_cached_runtime(
+    application_properties: str,
+    symbols_source_sha: str,
+    symbols_class: str,
+    symbols_class_sha: str,
+    slab_class: str,
+    slab_class_sha: str,
+    runtime_source_sha: str,
+) -> bool:
+    # Match the installer's exact `awk -F=` application.version field.
+    versions = []
+    for line in Path(application_properties).read_bytes().split(b"\n"):
+        key, _, value = line.partition(b"=")
+        if key == b"application.version":
+            versions.append(value.partition(b"=")[0])
+    if b"\n".join(versions).rstrip(b"\n") != b"12.2":
+        return False
+    files = (
+        (ROOT / "ghidra/runtime-patches/src/ghidra/pcode/exec/SymbolsCache.java", symbols_source_sha),
+        (Path(symbols_class), symbols_class_sha),
+        (Path(slab_class), slab_class_sha),
+    )
+    return (
+        all(sha256_file(path) == expected for path, expected in files)
+        and _p1me_runtime_source_sha256() == runtime_source_sha
+    )
 
 
 def collect_sources() -> dict[str, str]:
@@ -117,10 +166,28 @@ def main() -> int:
     parser.add_argument("--ghidra-version")
     parser.add_argument("--cli-version")
     parser.add_argument("--sla", type=Path, help="Compiled v850e3.sla in the built extension to fingerprint")
+    parser.add_argument("--p1me-runtime-source-sha256", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--check-cached-runtime", nargs=7, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     if args.source_only and not args.expect:
         parser.error("--source-only requires --expect")
+
+    if args.p1me_runtime_source_sha256:
+        print(_p1me_runtime_source_sha256())
+        return 0
+
+    if args.check_cached_runtime is not None:
+        try:
+            current = _check_cached_runtime(*args.check_cached_runtime)
+        except OSError as exc:
+            print(f"ERROR: cannot read Ghidra runtime cache inputs: {exc}", file=sys.stderr)
+            return 1
+        if not current:
+            print("ERROR: installed Ghidra runtime does not match processor cache", file=sys.stderr)
+            return 1
+        if not args.expect:
+            return 0
 
     manifest = build_manifest(
         ghidra_version=args.ghidra_version,
@@ -164,13 +231,14 @@ def main() -> int:
             f"[PASS] {mode} processor manifest == {manifest['source_fingerprint']}"
         )
 
-    text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
-    if args.write:
-        args.write.parent.mkdir(parents=True, exist_ok=True)
-        args.write.write_text(text)
-        print(f"Wrote {args.write}")
-    elif not args.expect:
-        sys.stdout.write(text)
+    if args.write or not args.expect:
+        text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+        if args.write:
+            args.write.parent.mkdir(parents=True, exist_ok=True)
+            args.write.write_text(text)
+            print(f"Wrote {args.write}")
+        else:
+            sys.stdout.write(text)
     return 0
 
 

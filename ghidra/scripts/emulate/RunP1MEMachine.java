@@ -60,6 +60,7 @@ import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -619,17 +620,571 @@ public class RunP1MEMachine extends GhidraScript {
         List<Scenario> scenarios;
     }
 
-    /** Buffered trace storage: retain rows on disk, not for the lifetime of the emulator. */
+    private static final byte[] DIGIT_TENS = new byte[100];
+    private static final byte[] DIGIT_ONES = new byte[100];
+    static {
+        for (int i = 0; i < 100; i++) {
+            DIGIT_TENS[i] = (byte) ('0' + (i / 10));
+            DIGIT_ONES[i] = (byte) ('0' + (i % 10));
+        }
+    }
+
+    private static int writeDecimal(byte[] out, int pos, long value, byte[] scratch) {
+        if (value < 0) {
+            if (value == Long.MIN_VALUE) {
+                System.arraycopy(JsonRows.Utf8JsonWriter.LONG_MIN, 0, out, pos,
+                    JsonRows.Utf8JsonWriter.LONG_MIN.length);
+                return pos + JsonRows.Utf8JsonWriter.LONG_MIN.length;
+            }
+            out[pos++] = '-';
+            value = -value;
+        }
+        if (value < 10) {
+            out[pos++] = (byte) ('0' + value);
+            return pos;
+        }
+        if (value < 100) {
+            int v = (int) value;
+            out[pos++] = DIGIT_TENS[v];
+            out[pos++] = DIGIT_ONES[v];
+            return pos;
+        }
+        int cursor = scratch.length;
+        while (value >= 100) {
+            long q = value / 100;
+            int r = (int) (value - q * 100);
+            scratch[--cursor] = DIGIT_ONES[r];
+            scratch[--cursor] = DIGIT_TENS[r];
+            value = q;
+        }
+        if (value >= 10) {
+            int v = (int) value;
+            scratch[--cursor] = DIGIT_ONES[v];
+            scratch[--cursor] = DIGIT_TENS[v];
+        } else {
+            scratch[--cursor] = (byte) ('0' + value);
+        }
+        int len = scratch.length - cursor;
+        System.arraycopy(scratch, cursor, out, pos, len);
+        return pos + len;
+    }
+
+    /** Compact binary storage for bus-access rows, formatted straight to the report on export. */
+    static final class MemoryRows implements Closeable {
+        private static final int CHUNK_ROWS = 16384;
+        private static final int MAX_MEM_CHUNKS = 64; // 1,048,576 rows = 16 MiB in RAM
+        private static final String ADDRESS_START = ",\"address\":\"0x";
+
+        private static final class AccessLayout {
+            final boolean write;
+            final int size, id, pcOffset, maxRowBytes;
+            final String evidence, initiator;
+            final byte[] beforeTick, afterTick;
+            final AccessLayout next;
+            long previousPc = -1, previousAddress = -1;
+
+            AccessLayout(int id, boolean write, int size, String evidence, String initiator,
+                    AccessLayout next) {
+                this.id = id;
+                this.write = write;
+                this.size = size;
+                this.evidence = evidence;
+                this.initiator = initiator;
+                this.next = next;
+                String start = "{\"kind\":\"" + (write ? "write" : "read") + "\",\"pc\":\"0x";
+                pcOffset = start.length();
+                beforeTick = (start + "FFFFFFFF\",\"instruction\":").getBytes(StandardCharsets.US_ASCII);
+                StringBuilder tail = new StringBuilder(ADDRESS_START).append("FFFFFFFF\",\"size\":")
+                    .append(size).append(",\"evidence\":\"");
+                JsonRows.Utf8JsonWriter.appendEscaped(tail, evidence);
+                if (initiator != null) {
+                    tail.append("\",\"initiator\":\"");
+                    JsonRows.Utf8JsonWriter.appendEscaped(tail, initiator);
+                }
+                afterTick = tail.append("\"}").toString().getBytes(StandardCharsets.UTF_8);
+                maxRowBytes = 1 + beforeTick.length + 20 + afterTick.length;
+            }
+        }
+
+        private record Span(long start, long end) {}
+
+        private final Path directory;
+        private final List<long[]> fullChunks = new ArrayList<>();
+        private long[] current;
+        private int currentRows;
+        private FileChannel spill;
+        private long spilledRows;
+        private long totalStored;
+        private final AccessLayout[] layoutTable = new AccessLayout[32];
+        private AccessLayout[] layouts = new AccessLayout[16];
+        private int layoutCount;
+        long count;
+        boolean sealed;
+        boolean discard;
+        private final List<Span> trials = new ArrayList<>();
+        private long trialStart = -1;
+
+        MemoryRows(Path directory) {
+            this.directory = directory;
+        }
+
+        long size() { return count; }
+
+        long checkpointCount() { return count; }
+
+        void restoreCount(long saved) { count = saved; }
+
+        void configureScenarioCapture(boolean capture) {
+            discard = !capture;
+        }
+
+        void beginTrial(boolean capture) {
+            if (trialStart != -1 || discard) throw new IllegalStateException("trial already active");
+            discard = !capture;
+            if (capture) trialStart = totalStored;
+        }
+
+        void endTrial() {
+            if (discard) trials.add(new Span(0, 0));
+            else {
+                if (trialStart < 0) throw new IllegalStateException("trial not active");
+                trials.add(new Span(trialStart, totalStored));
+            }
+            trialStart = -1;
+            discard = false;
+        }
+
+        private int resolveLayout(boolean write, int size, String evidence, String initiator) {
+            int slot = (evidence.hashCode() + 31 * size + (write ? 1 : 0)) & (layoutTable.length - 1);
+            AccessLayout layout = layoutTable[slot];
+            while (layout != null && (layout.write != write || layout.size != size
+                    || !evidence.equals(layout.evidence)
+                    || !java.util.Objects.equals(initiator, layout.initiator))) {
+                layout = layout.next;
+            }
+            if (layout != null) return layout.id;
+            int id = layoutCount++;
+            if (id > 0xffff) throw new IllegalStateException("too many distinct memory-access layouts");
+            layout = new AccessLayout(id, write, size, evidence, initiator, layoutTable[slot]);
+            layoutTable[slot] = layout;
+            if (id == layouts.length) layouts = Arrays.copyOf(layouts, layouts.length * 2);
+            layouts[id] = layout;
+            return id;
+        }
+
+        private void flushChunk() {
+            if (spill == null && fullChunks.size() < MAX_MEM_CHUNKS) {
+                fullChunks.add(current);
+                current = new long[CHUNK_ROWS * 2];
+                currentRows = 0;
+                return;
+            }
+            try {
+                ByteBuffer buf = ByteBuffer.allocate(CHUNK_ROWS * 16).order(ByteOrder.nativeOrder());
+                if (spill == null) {
+                    Path file = Files.createTempFile(directory, ".p1me-memory-", ".bin");
+                    try {
+                        spill = FileChannel.open(file, StandardOpenOption.READ,
+                            StandardOpenOption.WRITE, StandardOpenOption.DELETE_ON_CLOSE);
+                    }
+                    catch (IOException e) {
+                        Files.deleteIfExists(file);
+                        throw e;
+                    }
+                    for (long[] chunk : fullChunks) {
+                        writeChunkToSpill(chunk, buf);
+                        spilledRows += CHUNK_ROWS;
+                    }
+                    fullChunks.clear();
+                }
+                writeChunkToSpill(current, buf);
+                spilledRows += CHUNK_ROWS;
+                currentRows = 0;
+            }
+            catch (IOException e) {
+                throw new JsonIOException(e);
+            }
+        }
+
+        private void writeChunkToSpill(long[] chunk, ByteBuffer buf) throws IOException {
+            buf.clear();
+            buf.asLongBuffer().put(chunk);
+            buf.position(0).limit(CHUNK_ROWS * 16);
+            while (buf.hasRemaining()) spill.write(buf);
+        }
+
+        private void readSpilledChunk(int chunkIdx, ByteBuffer buf, long[] dst) throws IOException {
+            buf.clear();
+            long offset = (long) chunkIdx * CHUNK_ROWS * 16L;
+            while (buf.hasRemaining()) {
+                int n = spill.read(buf, offset);
+                if (n < 0) throw new IOException("truncated memory trace spool");
+                offset += n;
+            }
+            buf.flip();
+            buf.asLongBuffer().get(dst);
+        }
+
+        void addAccess(boolean write, long pc, long instruction, long address, int size,
+                String evidence, String initiator) {
+            if (sealed) throw new IllegalStateException("cannot append to a sealed trace");
+            if ((instruction & ~0x0000_ffff_ffff_ffffL) != 0)
+                throw new IllegalStateException("instruction tick exceeds 48-bit binary log");
+            int layoutId = resolveLayout(write, size, evidence, initiator);
+            if (current == null) current = new long[CHUNK_ROWS * 2];
+            else if (currentRows == CHUNK_ROWS) flushChunk();
+            int off = currentRows * 2;
+            current[off] = (pc & 0xffff_ffffL) | (address << 32);
+            current[off + 1] = instruction | ((long) layoutId << 48);
+            currentRows++;
+            totalStored++;
+            count++;
+        }
+
+        void appendNativeBus(long[] busLog, int busCount, long callBaseTick,
+                String[] windowEvidences, int[] layoutCache, String initiator) {
+            if (sealed) throw new IllegalStateException("cannot append to a sealed trace");
+            if (current == null) current = new long[CHUNK_ROWS * 2];
+            long[] chunk = current;
+            int rows = currentRows;
+            for (int i = 0; i < busCount; i++) {
+                long w0 = busLog[2 * i];
+                long w1 = busLog[2 * i + 1];
+                int size = (int) ((w0 >>> 32) & 0xff);
+                int winIdx = (int) ((w0 >>> 40) & 0xff);
+                int isWrite = (int) ((w0 >>> 48) & 1L);
+                int layoutId;
+                if (size < 16) {
+                    int key = (winIdx << 5) | (isWrite << 4) | size;
+                    layoutId = layoutCache[key];
+                    if (layoutId < 0) {
+                        layoutId = resolveLayout(isWrite != 0, size, windowEvidences[winIdx], initiator);
+                        layoutCache[key] = layoutId;
+                    }
+                } else {
+                    layoutId = resolveLayout(isWrite != 0, size, windowEvidences[winIdx], initiator);
+                }
+                long tick = callBaseTick + (w1 >>> 32);
+                if ((tick & ~0x0000_ffff_ffff_ffffL) != 0)
+                    throw new IllegalStateException("instruction tick exceeds 48-bit binary log");
+                if (rows == CHUNK_ROWS) {
+                    currentRows = rows;
+                    flushChunk();
+                    chunk = current;
+                    rows = 0;
+                }
+                int off = rows * 2;
+                chunk[off] = (w1 & 0xffff_ffffL) | (w0 << 32);
+                chunk[off + 1] = tick | ((long) layoutId << 48);
+                rows++;
+            }
+            currentRows = rows;
+            totalStored += busCount;
+            count += busCount;
+        }
+
+        void writeTo(JsonWriter destination, FileChannel report, int trial) throws IOException {
+            sealed = true;
+            Span span = trial < 0 ? new Span(0, totalStored) : trials.get(trial);
+            destination.beginArray();
+            if (span.start < span.end) {
+                destination.flush();
+                writeSpan(report, span.start, span.end);
+            }
+            destination.endArray();
+        }
+
+        private void writeSpan(FileChannel report, long start, long end) throws IOException {
+            int maxRowBytes = 256;
+            for (int i = 0; i < layoutCount; i++) {
+                if (layouts[i].maxRowBytes > maxRowBytes) maxRowBytes = layouts[i].maxRowBytes;
+            }
+            byte[] out = new byte[Math.max(256 * 1024, maxRowBytes)];
+            ByteBuffer outBuf = ByteBuffer.wrap(out);
+            byte[] scratch = new byte[20];
+            int outPos = 0;
+            boolean emitted = false;
+            ByteBuffer spillBuf = null;
+            long[] spillLongs = null;
+            int loadedSpillChunk = -1;
+            long row = start;
+            while (row < end) {
+                long[] chunk;
+                int off;
+                int runEnd;
+                if (row < spilledRows) {
+                    int chunkIdx = (int) (row / CHUNK_ROWS);
+                    off = (int) (row % CHUNK_ROWS);
+                    if (spillBuf == null) {
+                        spillBuf = ByteBuffer.allocate(CHUNK_ROWS * 16).order(ByteOrder.nativeOrder());
+                        spillLongs = new long[CHUNK_ROWS * 2];
+                    }
+                    if (chunkIdx != loadedSpillChunk) {
+                        readSpilledChunk(chunkIdx, spillBuf, spillLongs);
+                        loadedSpillChunk = chunkIdx;
+                    }
+                    chunk = spillLongs;
+                    runEnd = (int) Math.min(CHUNK_ROWS, off + (end - row));
+                } else {
+                    long memIdx = row - spilledRows;
+                    int chunkIdx = (int) (memIdx / CHUNK_ROWS);
+                    off = (int) (memIdx % CHUNK_ROWS);
+                    boolean isFull = chunkIdx < fullChunks.size();
+                    chunk = isFull ? fullChunks.get(chunkIdx) : current;
+                    int limit = isFull ? CHUNK_ROWS : currentRows;
+                    runEnd = (int) Math.min(limit, off + (end - row));
+                }
+                for (int j = off; j < runEnd; j++) {
+                    long w0 = chunk[2 * j];
+                    long w1 = chunk[2 * j + 1];
+                    long pc = w0 & 0xffff_ffffL;
+                    long addr = w0 >>> 32;
+                    long tick = w1 & 0x0000_ffff_ffff_ffffL;
+                    AccessLayout layout = layouts[(int) (w1 >>> 48)];
+                    if (outPos + layout.maxRowBytes > out.length) {
+                        outBuf.clear().limit(outPos);
+                        while (outBuf.hasRemaining()) report.write(outBuf);
+                        outPos = 0;
+                    }
+                    if (emitted) out[outPos++] = ',';
+                    else emitted = true;
+                    if (pc != layout.previousPc) {
+                        JsonRows.Utf8JsonWriter.writeHex32(layout.beforeTick, layout.pcOffset, (int) pc);
+                        layout.previousPc = pc;
+                    }
+                    if (addr != layout.previousAddress) {
+                        JsonRows.Utf8JsonWriter.writeHex32(layout.afterTick, ADDRESS_START.length(), (int) addr);
+                        layout.previousAddress = addr;
+                    }
+                    System.arraycopy(layout.beforeTick, 0, out, outPos, layout.beforeTick.length);
+                    outPos += layout.beforeTick.length;
+                    outPos = writeDecimal(out, outPos, tick, scratch);
+                    System.arraycopy(layout.afterTick, 0, out, outPos, layout.afterTick.length);
+                    outPos += layout.afterTick.length;
+                }
+                row += (runEnd - off);
+            }
+            if (outPos != 0) {
+                outBuf.clear().limit(outPos);
+                while (outBuf.hasRemaining()) report.write(outBuf);
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (spill != null) spill.close();
+        }
+    }
+
+    /** Buffer device-event rows in memory, keeping alias-writes binary until report export. */
     static final class JsonRows implements Closeable {
-        final Path path;
-        final FileChannel spool;
-        final Utf8JsonWriter writer;
+        private static final int ALIAS_CHUNK_ROWS = 16384;
+        private static final int ALIAS_MAX_MEM_CHUNKS = 64; // 1,048,576 aliases = 12 MiB in RAM
+
+        private static final class AliasStore implements Closeable {
+            private final Path directory;
+            private final List<long[]> fullFromTo = new ArrayList<>();
+            private final List<int[]> fullSizes = new ArrayList<>();
+            private long[] curFromTo;
+            private int[] curSizes;
+            private int curRows;
+            private FileChannel spill;
+            private long spilledRows;
+            private long totalRows;
+
+            AliasStore(Path directory) {
+                this.directory = directory;
+            }
+
+            long size() { return totalRows; }
+
+            private void flushChunk() {
+                if (spill == null && fullFromTo.size() < ALIAS_MAX_MEM_CHUNKS) {
+                    fullFromTo.add(curFromTo);
+                    fullSizes.add(curSizes);
+                    curFromTo = new long[ALIAS_CHUNK_ROWS];
+                    curSizes = new int[ALIAS_CHUNK_ROWS];
+                    curRows = 0;
+                    return;
+                }
+                try {
+                    ByteBuffer buf = ByteBuffer.allocate(ALIAS_CHUNK_ROWS * 12).order(ByteOrder.nativeOrder());
+                    if (spill == null) {
+                        Path file = Files.createTempFile(directory, ".p1me-aliases-", ".bin");
+                        try {
+                            spill = FileChannel.open(file, StandardOpenOption.READ,
+                                StandardOpenOption.WRITE, StandardOpenOption.DELETE_ON_CLOSE);
+                        }
+                        catch (IOException e) {
+                            Files.deleteIfExists(file);
+                            throw e;
+                        }
+                        for (int i = 0; i < fullFromTo.size(); i++) {
+                            writeChunkToSpill(fullFromTo.get(i), fullSizes.get(i), buf);
+                            spilledRows += ALIAS_CHUNK_ROWS;
+                        }
+                        fullFromTo.clear();
+                        fullSizes.clear();
+                    }
+                    writeChunkToSpill(curFromTo, curSizes, buf);
+                    spilledRows += ALIAS_CHUNK_ROWS;
+                    curRows = 0;
+                }
+                catch (IOException e) {
+                    throw new JsonIOException(e);
+                }
+            }
+
+            private void writeChunkToSpill(long[] fromTo, int[] sizes, ByteBuffer buf) throws IOException {
+                buf.clear();
+                buf.asLongBuffer().put(fromTo);
+                buf.position(ALIAS_CHUNK_ROWS * 8);
+                buf.asIntBuffer().put(sizes);
+                buf.position(0).limit(ALIAS_CHUNK_ROWS * 12);
+                while (buf.hasRemaining()) spill.write(buf);
+            }
+
+            private void readSpilledChunk(int chunkIdx, ByteBuffer buf, long[] fromTo, int[] sizes)
+                    throws IOException {
+                buf.clear();
+                long offset = (long) chunkIdx * ALIAS_CHUNK_ROWS * 12L;
+                while (buf.hasRemaining()) {
+                    int n = spill.read(buf, offset);
+                    if (n < 0) throw new IOException("truncated alias trace spool");
+                    offset += n;
+                }
+                buf.position(0).limit(ALIAS_CHUNK_ROWS * 8);
+                buf.asLongBuffer().get(fromTo);
+                buf.position(ALIAS_CHUNK_ROWS * 8).limit(ALIAS_CHUNK_ROWS * 12);
+                buf.asIntBuffer().get(sizes);
+            }
+
+            void append(long from, long to, int size) {
+                if (curFromTo == null) {
+                    curFromTo = new long[ALIAS_CHUNK_ROWS];
+                    curSizes = new int[ALIAS_CHUNK_ROWS];
+                } else if (curRows == ALIAS_CHUNK_ROWS) {
+                    flushChunk();
+                }
+                curFromTo[curRows] = (from & 0xffff_ffffL) | (to << 32);
+                curSizes[curRows] = size;
+                curRows++;
+                totalRows++;
+            }
+
+            void writeSpan(FileChannel report, long start, long end, boolean leadingComma) throws IOException {
+                byte[] template = new byte[Utf8JsonWriter.ALIAS_PREFIX.length + 8
+                    + Utf8JsonWriter.ALIAS_MIDDLE.length + 8 + Utf8JsonWriter.ALIAS_SIZE.length + 21];
+                int firstAddr = Utf8JsonWriter.ALIAS_PREFIX.length;
+                int midOff = firstAddr + 8;
+                int secondAddr = midOff + Utf8JsonWriter.ALIAS_MIDDLE.length;
+                int sizePrefixOff = secondAddr + 8;
+                int sizeNumOff = sizePrefixOff + Utf8JsonWriter.ALIAS_SIZE.length;
+                System.arraycopy(Utf8JsonWriter.ALIAS_PREFIX, 0, template, 0, Utf8JsonWriter.ALIAS_PREFIX.length);
+                System.arraycopy(Utf8JsonWriter.ALIAS_MIDDLE, 0, template, midOff, Utf8JsonWriter.ALIAS_MIDDLE.length);
+                System.arraycopy(Utf8JsonWriter.ALIAS_SIZE, 0, template, sizePrefixOff, Utf8JsonWriter.ALIAS_SIZE.length);
+
+                byte[] out = new byte[256 * 1024];
+                ByteBuffer outBuf = ByteBuffer.wrap(out);
+                byte[] scratch = new byte[20];
+                int outPos = 0;
+                boolean hasPrev = false;
+                long prevFromTo = 0;
+                int prevSize = 0;
+                int templateLen = 0;
+                boolean emitted = leadingComma;
+                ByteBuffer spillBuf = null;
+                long[] spillFromTo = null;
+                int[] spillSizes = null;
+                int loadedSpillChunk = -1;
+                long row = start;
+                while (row < end) {
+                    long[] fromToChunk;
+                    int[] sizeChunk;
+                    int off;
+                    int runEnd;
+                    if (row < spilledRows) {
+                        int chunkIdx = (int) (row / ALIAS_CHUNK_ROWS);
+                        off = (int) (row % ALIAS_CHUNK_ROWS);
+                        if (spillBuf == null) {
+                            spillBuf = ByteBuffer.allocate(ALIAS_CHUNK_ROWS * 12).order(ByteOrder.nativeOrder());
+                            spillFromTo = new long[ALIAS_CHUNK_ROWS];
+                            spillSizes = new int[ALIAS_CHUNK_ROWS];
+                        }
+                        if (chunkIdx != loadedSpillChunk) {
+                            readSpilledChunk(chunkIdx, spillBuf, spillFromTo, spillSizes);
+                            loadedSpillChunk = chunkIdx;
+                        }
+                        fromToChunk = spillFromTo;
+                        sizeChunk = spillSizes;
+                        runEnd = (int) Math.min(ALIAS_CHUNK_ROWS, off + (end - row));
+                    } else {
+                        long memIdx = row - spilledRows;
+                        int chunkIdx = (int) (memIdx / ALIAS_CHUNK_ROWS);
+                        off = (int) (memIdx % ALIAS_CHUNK_ROWS);
+                        boolean isFull = chunkIdx < fullFromTo.size();
+                        fromToChunk = isFull ? fullFromTo.get(chunkIdx) : curFromTo;
+                        sizeChunk = isFull ? fullSizes.get(chunkIdx) : curSizes;
+                        int limit = isFull ? ALIAS_CHUNK_ROWS : curRows;
+                        runEnd = (int) Math.min(limit, off + (end - row));
+                    }
+                    for (int j = off; j < runEnd; j++) {
+                        long fromTo = fromToChunk[j];
+                        int size = sizeChunk[j];
+                        if (!hasPrev || fromTo != prevFromTo || size != prevSize) {
+                            if (!hasPrev || fromTo != prevFromTo) {
+                                Utf8JsonWriter.writeHex32(template, firstAddr, (int) fromTo);
+                                Utf8JsonWriter.writeHex32(template, secondAddr, (int) (fromTo >>> 32));
+                                prevFromTo = fromTo;
+                            }
+                            if (!hasPrev || size != prevSize) {
+                                int pos = writeDecimal(template, sizeNumOff, size, scratch);
+                                template[pos++] = '}';
+                                templateLen = pos;
+                                prevSize = size;
+                            }
+                            hasPrev = true;
+                        }
+                        if (outPos + 1 + templateLen > out.length) {
+                            outBuf.clear().limit(outPos);
+                            while (outBuf.hasRemaining()) report.write(outBuf);
+                            outPos = 0;
+                        }
+                        if (emitted) out[outPos++] = ',';
+                        else emitted = true;
+                        System.arraycopy(template, 0, out, outPos, templateLen);
+                        outPos += templateLen;
+                    }
+                    row += (runEnd - off);
+                }
+                if (outPos != 0) {
+                    outBuf.clear().limit(outPos);
+                    while (outBuf.hasRemaining()) report.write(outBuf);
+                }
+            }
+
+            @Override
+            public void close() throws IOException {
+                if (spill != null) spill.close();
+            }
+        }
+
+        private record Segment(boolean alias, long start, long end) {}
+
+        private final Path directory;
+        private final String prefix;
+        private Utf8JsonWriter writer;
+        private final AliasStore aliases;
+        private final List<Segment> segments = new ArrayList<>();
+        private boolean openSegment;
+        private boolean openIsAlias;
+        private long openStart;
         final Map<String, long[]> kindCounts;
         long count;
         boolean sealed;
         record Span(long start, long end) {}
         private final List<Span> trials = new ArrayList<>();
-        private long trialStart = -1;
+        private int trialStartSegment = -1;
         Consumer<JsonObject> listener;
         boolean discard;
         private Set<String> projectedKinds;
@@ -712,7 +1267,7 @@ public class RunP1MEMachine extends GhidraScript {
                     return;
                 }
                 tree = null;
-                requireOpen();
+                beginJsonRow();
                 writer.beforeRow();
                 writer.output.write(kind.head);
             }
@@ -812,17 +1367,21 @@ public class RunP1MEMachine extends GhidraScript {
                 "0123456789ABCDEF".getBytes(StandardCharsets.US_ASCII);
 
             private static final class ByteSink implements Closeable {
-                private final FileChannel channel;
-                private final byte[] bytes = new byte[1048576];
+                private final Path directory;
+                private final String prefix;
+                private FileChannel channel;
+                private long spilled;
+                private final byte[] bytes = new byte[64 * 1024];
                 private final ByteBuffer transfer = ByteBuffer.wrap(bytes);
                 private int size;
 
-                ByteSink(FileChannel channel) {
-                    this.channel = channel;
+                ByteSink(Path directory, String prefix) {
+                    this.directory = directory;
+                    this.prefix = prefix;
                 }
 
-                int remaining() {
-                    return bytes.length - size;
+                long position() {
+                    return spilled + size;
                 }
 
                 void write(int value) throws IOException {
@@ -835,6 +1394,11 @@ public class RunP1MEMachine extends GhidraScript {
                 }
 
                 void write(byte[] source, int offset, int length) throws IOException {
+                    if (length <= bytes.length - size) {
+                        System.arraycopy(source, offset, bytes, size, length);
+                        size += length;
+                        return;
+                    }
                     while (length != 0) {
                         if (size == bytes.length) flush();
                         int copied = Math.min(length, bytes.length - size);
@@ -855,17 +1419,39 @@ public class RunP1MEMachine extends GhidraScript {
                     }
                 }
 
-                void flush() throws IOException {
-                    transfer.clear();
-                    transfer.limit(size);
+                private void flush() throws IOException {
+                    if (channel == null) {
+                        Path file = Files.createTempFile(directory, prefix, ".json");
+                        try {
+                            channel = FileChannel.open(file, StandardOpenOption.READ,
+                                StandardOpenOption.WRITE, StandardOpenOption.DELETE_ON_CLOSE);
+                        }
+                        catch (IOException e) {
+                            Files.deleteIfExists(file);
+                            throw e;
+                        }
+                    }
+                    transfer.clear().limit(size);
                     while (transfer.hasRemaining()) channel.write(transfer);
+                    spilled += size;
                     size = 0;
                 }
 
+                void copyTo(FileChannel report, long start, long end) throws IOException {
+                    long diskEnd = Math.min(end, spilled);
+                    while (start < diskEnd) {
+                        long n = channel.transferTo(start, diskEnd - start, report);
+                        if (n == 0) throw new IOException("incomplete trace spool: " + prefix);
+                        start += n;
+                    }
+                    if (start < end) {
+                        transfer.clear().position((int) (start - spilled)).limit((int) (end - spilled));
+                        while (transfer.hasRemaining()) report.write(transfer);
+                    }
+                }
                 @Override
                 public void close() throws IOException {
-                    try { flush(); }
-                    finally { channel.close(); }
+                    if (channel != null) channel.close();
                 }
             }
             private static final class RowSchema {
@@ -930,22 +1516,12 @@ public class RunP1MEMachine extends GhidraScript {
                 "{\"kind\":\"interrupt-request\",\"channel\":".getBytes(StandardCharsets.US_ASCII);
             private static final byte[] TICK_FIELD =
                 ",\"scheduler_tick\":".getBytes(StandardCharsets.US_ASCII);
-            private final byte[] aliasBuffer =
-                new byte[ALIAS_PREFIX.length + 8 + ALIAS_MIDDLE.length + 8
-                    + ALIAS_SIZE.length + 2];
             private final Map<String, List<RowSchema>> rowSchemas = new HashMap<>();
             private JsonElement[] rowValues = new JsonElement[16];
-            private boolean firstRow = true;
+            boolean firstRow = true;
 
-            Utf8JsonWriter(FileChannel channel) throws IOException {
-                output = new ByteSink(channel);
-                int offset = 0;
-                System.arraycopy(ALIAS_PREFIX, 0, aliasBuffer, offset, ALIAS_PREFIX.length);
-                offset += ALIAS_PREFIX.length + 8;
-                System.arraycopy(ALIAS_MIDDLE, 0, aliasBuffer, offset, ALIAS_MIDDLE.length);
-                offset += ALIAS_MIDDLE.length + 8;
-                System.arraycopy(ALIAS_SIZE, 0, aliasBuffer, offset, ALIAS_SIZE.length);
-                output.write('[');
+            Utf8JsonWriter(Path directory, String prefix) {
+                output = new ByteSink(directory, prefix);
             }
 
             private void beforeRow() throws IOException {
@@ -966,48 +1542,6 @@ public class RunP1MEMachine extends GhidraScript {
                 output.write(TICK_FIELD);
                 writeLong(tick);
                 output.write('}');
-            }
-
-            void writeAccess(String kind, String pc, long instruction, String address, int size,
-                    String evidence, String initiator) throws IOException {
-                beforeRow();
-                output.write('{');
-                writeName("kind", true);
-                writeString(kind);
-                writeName("pc", false);
-                writeString(pc);
-                writeName("instruction", false);
-                writeLong(instruction);
-                writeName("address", false);
-                writeString(address);
-                writeName("size", false);
-                writeLong(size);
-                writeName("evidence", false);
-                writeString(evidence);
-                if (initiator != null) {
-                    writeName("initiator", false);
-                    writeString(initiator);
-                }
-                output.write('}');
-            }
-
-            void writeAlias(long from, long to, int size) throws IOException {
-                beforeRow();
-                int firstAddress = ALIAS_PREFIX.length;
-                int secondAddress = firstAddress + 8 + ALIAS_MIDDLE.length;
-                writeHex32(aliasBuffer, firstAddress, (int) from);
-                writeHex32(aliasBuffer, secondAddress, (int) to);
-                int number = secondAddress + 8 + ALIAS_SIZE.length;
-                if (size >= 0 && size < 10) {
-                    aliasBuffer[number] = (byte) ('0' + size);
-                    aliasBuffer[number + 1] = '}';
-                    output.write(aliasBuffer);
-                }
-                else {
-                    output.write(aliasBuffer, 0, number);
-                    writeLong(size);
-                    output.write('}');
-                }
             }
 
             private void writeRowObject(JsonObject row) throws IOException {
@@ -1254,32 +1788,46 @@ public class RunP1MEMachine extends GhidraScript {
                     .append((char) HEX[value & 15]);
             }
 
-            void finish() throws IOException {
-                output.write(']');
-                output.flush();
-            }
-
-            void flush() throws IOException {
-                output.flush();
-            }
-
             @Override
             public void close() throws IOException {
                 output.close();
             }
         }
 
-        JsonRows(Path directory, String prefix, boolean countKinds) throws IOException {
-            path = Files.createTempFile(directory, prefix, ".json");
-            try {
-                spool = FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE);
-                writer = new Utf8JsonWriter(spool);
-            }
-            catch (IOException exception) {
-                Files.deleteIfExists(path);
-                throw exception;
-            }
+        JsonRows(Path directory, String prefix, boolean countKinds) {
+            this.directory = directory;
+            this.prefix = prefix;
+            this.aliases = new AliasStore(directory);
             kindCounts = countKinds ? new HashMap<>() : null;
+        }
+
+        private void closeOpenSegment() {
+            if (!openSegment) return;
+            long end = openIsAlias ? aliases.size() : writer.output.position();
+            if (end > openStart) segments.add(new Segment(openIsAlias, openStart, end));
+            openSegment = false;
+        }
+
+        private void beginJsonRow() {
+            if (sealed) throw new IllegalStateException("cannot append to a sealed trace");
+            if (writer == null) writer = new Utf8JsonWriter(directory, prefix);
+            if (openSegment && openIsAlias) closeOpenSegment();
+            if (!openSegment) {
+                openSegment = true;
+                openIsAlias = false;
+                openStart = writer.output.position();
+                writer.firstRow = true;
+            }
+        }
+
+        private void beginAliasRow() {
+            if (sealed) throw new IllegalStateException("cannot append to a sealed trace");
+            if (openSegment && !openIsAlias) closeOpenSegment();
+            if (!openSegment) {
+                openSegment = true;
+                openIsAlias = true;
+                openStart = aliases.size();
+            }
         }
 
         void add(JsonObject row) {
@@ -1294,7 +1842,7 @@ public class RunP1MEMachine extends GhidraScript {
 
         private void add(JsonObject row, String kind, boolean stored) {
             if (stored) {
-                requireOpen();
+                beginJsonRow();
                 try {
                     writer.writeRow(row);
                 }
@@ -1321,10 +1869,6 @@ public class RunP1MEMachine extends GhidraScript {
                 lastKindCounter = counter;
             }
             counter[0] += count;
-        }
-
-        private void requireOpen() {
-            if (sealed) throw new IllegalStateException("cannot append to a sealed trace");
         }
 
         private boolean spoolsKind(String kind) {
@@ -1438,52 +1982,11 @@ public class RunP1MEMachine extends GhidraScript {
             }
         }
 
-        private void writeAccess(String kind, JsonPrimitive pc, long instruction,
-                                 JsonPrimitive address, int size, String evidence,
-                                 String initiator) {
-            try {
-                writer.writeAccess(kind, pc.getAsString(), instruction, address.getAsString(),
-                    size, evidence, initiator);
-            }
-            catch (IOException e) {
-                throw new JsonIOException(e);
-            }
-        }
-
-        private void addAccess(String kind, JsonPrimitive pc, long instruction,
-                               JsonPrimitive address, int size, String evidence, String initiator) {
-            if (!discard) {
-                requireOpen();
-                writeAccess(kind, pc, instruction, address, size, evidence, initiator);
-            }
-            JsonObject row = null;
-            if (listener != null) {
-                row = new JsonObject();
-                row.addProperty("kind", kind);
-                row.add("pc", pc);
-                row.addProperty("instruction", instruction);
-                row.add("address", address);
-                row.addProperty("size", size);
-                row.addProperty("evidence", evidence);
-                if (initiator != null) row.addProperty("initiator", initiator);
-            }
-            finishRow(row, kind, !discard);
-        }
-
-        private void writeAlias(long from, long to, int size) {
-            try {
-                writer.writeAlias(from, to, size);
-            }
-            catch (IOException e) {
-                throw new JsonIOException(e);
-            }
-        }
-
         private void addAlias(long from, long to, int size) {
             boolean stored = spoolsAlias();
             if (stored) {
-                requireOpen();
-                writeAlias(from, to, size);
+                beginAliasRow();
+                aliases.append(from, to, size);
             }
             JsonObject row = null;
             if (listener != null) {
@@ -1496,8 +1999,23 @@ public class RunP1MEMachine extends GhidraScript {
             finishRow(row, ALIAS_WRITE, stored);
         }
 
-        boolean wantsRows() {
-            return !discard || listener != null;
+        void appendNativeAliases(long[] busLog, int busCount, long[] mirrorDeltas) {
+            long added = 0;
+            for (int i = 0; i < busCount; i++) {
+                long w0 = busLog[2 * i];
+                if (((w0 >>> 49) & 1L) == 0) continue;
+                if (added == 0) beginAliasRow();
+                long addr = w0 & 0xffff_ffffL;
+                int size = (int) ((w0 >>> 32) & 0xff);
+                int winIdx = (int) ((w0 >>> 40) & 0xff);
+                long to = (addr + mirrorDeltas[winIdx]) & 0xffff_ffffL;
+                aliases.append(addr, to, size);
+                added++;
+            }
+            if (added != 0) {
+                count += added;
+                if (kindCounts != null) incrementKind(ALIAS_WRITE, added);
+            }
         }
 
         void addInterruptRequest(int channel, long tick, boolean firmwareOnly, long control) {
@@ -1513,7 +2031,7 @@ public class RunP1MEMachine extends GhidraScript {
                 return;
             }
             if (stored) {
-                requireOpen();
+                beginJsonRow();
                 try {
                     writer.writeInterruptRequest(channel, tick);
                 }
@@ -1556,11 +2074,6 @@ public class RunP1MEMachine extends GhidraScript {
             }
         }
 
-        private long position() throws IOException {
-            writer.flush();
-            return spool.position();
-        }
-
         void configureScenarioCapture(boolean capture, List<String> eventKinds) {
             discard = !capture;
             if (eventKinds != null) {
@@ -1570,9 +2083,10 @@ public class RunP1MEMachine extends GhidraScript {
         }
 
         void beginTrial(boolean capture, List<String> eventKinds) throws IOException {
-            if (trialStart != -1 || discard) throw new IllegalStateException("trial already active");
+            if (trialStartSegment != -1 || discard) throw new IllegalStateException("trial already active");
+            closeOpenSegment();
             discard = !capture;
-            if (capture) trialStart = position();
+            if (capture) trialStartSegment = segments.size();
             if (eventKinds != null) {
                 projectedKinds = Set.copyOf(eventKinds);
                 includesAlias = projectedKinds.contains(ALIAS_WRITE);
@@ -1583,15 +2097,13 @@ public class RunP1MEMachine extends GhidraScript {
         }
 
         JsonObject endTrial() throws IOException {
+            closeOpenSegment();
             if (discard) trials.add(new Span(0, 0));
             else {
-                if (trialStart < 0) throw new IllegalStateException("trial not active");
-                long end = position();
-                // If the spool already had a row, the first new row starts with a comma.
-                long start = trialStart > 1 && end > trialStart ? trialStart + 1 : trialStart;
-                trials.add(new Span(start, end));
+                if (trialStartSegment < 0) throw new IllegalStateException("trial not active");
+                trials.add(new Span(trialStartSegment, segments.size()));
             }
-            trialStart = -1;
+            trialStartSegment = -1;
             discard = false;
             if (projectedKinds == null) return null;
             JsonObject counts = new JsonObject();
@@ -1606,20 +2118,31 @@ public class RunP1MEMachine extends GhidraScript {
             return counts;
         }
 
-        // Copy the encoded rows between the destination's array delimiters.
+        private static final byte[] COMMA_BYTE = {','};
+
+        // Copy or format segments between the destination's array delimiters.
         void writeTo(JsonWriter destination, FileChannel report, int trial) throws IOException {
-            if (!sealed) {
-                writer.finish();
-                sealed = true;
-            }
-            Span span = trial < 0 ? new Span(1, spool.size() - 1) : trials.get(trial);
+            closeOpenSegment();
+            sealed = true;
+            int segStart = trial < 0 ? 0 : (int) trials.get(trial).start;
+            int segEnd = trial < 0 ? segments.size() : (int) trials.get(trial).end;
             destination.beginArray();
-            if (span.start < span.end) {
+            if (segStart < segEnd) {
                 destination.flush();
-                for (long at = span.start; at < span.end;) {
-                    long n = spool.transferTo(at, span.end - at, report);
-                    if (n == 0) throw new IOException("incomplete trace spool: " + path);
-                    at += n;
+                boolean emitted = false;
+                for (int s = segStart; s < segEnd; s++) {
+                    Segment seg = segments.get(s);
+                    if (seg.start >= seg.end) continue;
+                    if (seg.alias) {
+                        aliases.writeSpan(report, seg.start, seg.end, emitted);
+                    } else {
+                        if (emitted) {
+                            ByteBuffer comma = ByteBuffer.wrap(COMMA_BYTE);
+                            while (comma.hasRemaining()) report.write(comma);
+                        }
+                        writer.output.copyTo(report, seg.start, seg.end);
+                    }
+                    emitted = true;
                 }
             }
             destination.endArray();
@@ -1627,8 +2150,9 @@ public class RunP1MEMachine extends GhidraScript {
 
         @Override
         public void close() throws IOException {
-            try { writer.close(); }
-            finally { Files.deleteIfExists(path); }
+            try (AliasStore a = aliases; Utf8JsonWriter w = writer) {
+                // Close both binary alias spill and JSON spool.
+            }
         }
     }
 
@@ -1653,12 +2177,9 @@ public class RunP1MEMachine extends GhidraScript {
         ExecutedPcs executed = new ExecutedPcs();
         long executedEpoch;
         final Map<String, Long> syncCounts = new LinkedHashMap<>();
-        final JsonRows memoryAccesses;
+        final MemoryRows memoryAccesses;
         final JsonRows deviceEvents;
         final WrittenBytes writtenBytes = new WrittenBytes();
-        private static final int HEX_CACHE_BITS = 12;
-        private final int[] hexKeys = new int[1 << HEX_CACHE_BITS];
-        private final JsonPrimitive[] hexValues = new JsonPrimitive[hexKeys.length];
         boolean traceLostAddress;
         boolean unobservedWrites;
         String busInitiator;
@@ -1817,23 +2338,9 @@ public class RunP1MEMachine extends GhidraScript {
             }
         }
         Trace(boolean instructionTraceEnabled, Path directory) throws IOException {
-            JsonRows memory = new JsonRows(directory, ".p1me-memory-", false);
-            JsonRows events = null;
-            try {
-                events = new JsonRows(directory, ".p1me-events-", true);
-                this.instructionRows = new InstructionRows(directory);
-            }
-            catch (IOException | RuntimeException exception) {
-                if (events != null) {
-                    try { events.close(); }
-                    catch (IOException cleanup) { exception.addSuppressed(cleanup); }
-                }
-                try { memory.close(); }
-                catch (IOException cleanup) { exception.addSuppressed(cleanup); }
-                throw exception;
-            }
-            memoryAccesses = memory;
-            deviceEvents = events;
+            memoryAccesses = new MemoryRows(directory);
+            deviceEvents = new JsonRows(directory, ".p1me-events-", true);
+            instructionRows = instructionTraceEnabled ? new InstructionRows(directory) : null;
             compareOperands = new ObservationRows(directory, ".p1me-compares-");
             tableIndices = new ObservationRows(directory, ".p1me-indices-");
             this.instructionTraceEnabled = instructionTraceEnabled;
@@ -1868,7 +2375,7 @@ public class RunP1MEMachine extends GhidraScript {
         @Override
         public void close() throws IOException {
             try (InstructionRows instructions = instructionRows;
-                 JsonRows memory = memoryAccesses; JsonRows events = deviceEvents;
+                 MemoryRows memory = memoryAccesses; JsonRows events = deviceEvents;
                  ObservationRows compares = compareOperands; ObservationRows indices = tableIndices) {
                 // Close every spool even if one cleanup fails.
             }
@@ -1881,7 +2388,6 @@ public class RunP1MEMachine extends GhidraScript {
                 executedEpoch++;
                 syncCounts.clear();
                 writtenBytes.clear();
-                Arrays.fill(hexValues, null);
             }
         }
 
@@ -2008,31 +2514,22 @@ public class RunP1MEMachine extends GhidraScript {
             syncCounts.put(operation, syncCounts.get(operation) + count);
         }
 
-        // Only immutable values are cached. No cached value depends on a checkpoint.
-        private JsonPrimitive hexAddress(long value) {
-            int key = (int) value;
-            int slot = (key * 0x9e3779b9) >>> (32 - HEX_CACHE_BITS);
-            JsonPrimitive cached = hexValues[slot];
-            if (cached == null || hexKeys[slot] != key) {
-                cached = new JsonPrimitive(hex32(key));
-                hexKeys[slot] = key;
-                hexValues[slot] = cached;
-            }
-            return cached;
-        }
 
         private static final int MAX_MEMORY_ROWS = 1 << 20;
 
         boolean retainsRead() {
-            return memoryAccesses.size() < MAX_MEMORY_ROWS
-                && (!memoryAccesses.discard || memoryAccesses.listener != null);
+            return !memoryAccesses.discard && memoryAccesses.size() < MAX_MEMORY_ROWS;
         }
-        boolean canDeferNativeBus(){
-            return !retainsRead() && memoryAccesses.listener==null &&
-                deviceEvents.listener==null && !deviceEvents.spoolsAlias();
+        long remainingMemoryRows() {
+            if (memoryAccesses.discard) return 0;
+            long rem = MAX_MEMORY_ROWS - memoryAccesses.size();
+            return rem > 0 ? rem : 0;
+        }
+        boolean spoolsAlias() {
+            return deviceEvents.spoolsAlias();
         }
         boolean canRunNativeBus() {
-            return memoryAccesses.listener == null && deviceEvents.listener == null;
+            return deviceEvents.listener == null;
         }
 
         // ABI flags shared with windowgraph-abi.h. Omitted rows do not imply omitted
@@ -2044,15 +2541,13 @@ public class RunP1MEMachine extends GhidraScript {
         int nativeRetirementFlags() {
             int flags = instructionRecordingActive ? NATIVE_SYNC : 0;
             boolean logRead = retainsRead();
-            boolean logWrite = (memoryAccesses.wantsRows() && memoryAccesses.size() < MAX_MEMORY_ROWS)
-                || deviceEvents.spoolsAlias();
+            boolean logWrite = logRead || deviceEvents.spoolsAlias();
             if (logRead) flags |= NATIVE_LOG_READ;
             if (logWrite) flags |= NATIVE_LOG_WRITE;
             if (recordsInstructionTrace()) flags |= NATIVE_LOG_TRACE;
-            if (!logWrite) {
-                boolean projected = deviceEvents.projectedKinds != null;
-                if (projected) flags |= NATIVE_ALIAS;
-                if (unobservedWrites) return flags;
+            boolean projected = deviceEvents.projectedKinds != null;
+            if (!logWrite && projected) flags |= NATIVE_ALIAS;
+            if (!unobservedWrites) {
                 if (!projected && memoryAccesses.size() < MAX_MEMORY_ROWS) flags |= NATIVE_MARK;
                 else if (!traceLostAddress) flags |= NATIVE_COVER;
             }
@@ -2082,7 +2577,7 @@ public class RunP1MEMachine extends GhidraScript {
                     traceLostAddress = true;
                 }
             }
-            return !full && memoryAccesses.wantsRows();
+            return !full && !memoryAccesses.discard;
         }
 
         private void addBusAccess(String kind, long pc, long address, int size, String evidence) {
@@ -2090,8 +2585,7 @@ public class RunP1MEMachine extends GhidraScript {
         }
 
         void addBusAccessAt(String kind, long pc, long instructionTick, long address, int size, String evidence) {
-            memoryAccesses.addAccess(kind, hexAddress(pc), instructionTick,
-                hexAddress(address), size, evidence, busInitiator);
+            memoryAccesses.addAccess("write".equals(kind), pc, instructionTick, address, size, evidence, busInitiator);
         }
 
         void aliasWrite(long from, long to, int size) {
@@ -2520,12 +3014,12 @@ public class RunP1MEMachine extends GhidraScript {
             final int writtenWords;
             final boolean traceLostAddress;
             final String busInitiator;
-            final JsonRows.Counters memoryCounters;
+            final long memoryCount;
             final JsonRows.Counters eventCounters;
             Checkpoint(Trace trace) throws IOException {
                 instructions = trace.instructions;
                 instructionTraceSize = trace.instructionTraceSize;
-                instructionSegments = trace.instructionRows.checkpoint();
+                instructionSegments = trace.instructionRows == null ? null : trace.instructionRows.checkpoint();
                 instructionShortcuts = List.copyOf(trace.instructionShortcuts);
                 recentPcs = trace.copyRecentPcs();
                 recentNext = trace.recentNext;
@@ -2540,7 +3034,7 @@ public class RunP1MEMachine extends GhidraScript {
                 writtenWords = trace.writtenBytes.words;
                 traceLostAddress = trace.traceLostAddress;
                 busInitiator = trace.busInitiator;
-                memoryCounters = trace.memoryAccesses.checkpointCounters();
+                memoryCount = trace.memoryAccesses.checkpointCount();
                 eventCounters = trace.deviceEvents.checkpointCounters();
             }
         }
@@ -2552,7 +3046,7 @@ public class RunP1MEMachine extends GhidraScript {
         void restore(Checkpoint checkpoint) throws IOException {
             instructions = checkpoint.instructions;
             instructionTraceSize = checkpoint.instructionTraceSize;
-            instructionRows.restore(checkpoint.instructionSegments);
+            if (instructionRows != null) instructionRows.restore(checkpoint.instructionSegments);
             instructionShortcuts.clear();
             instructionShortcuts.addAll(checkpoint.instructionShortcuts);
             compareOperands.restore(checkpoint.compareRows);
@@ -2569,14 +3063,14 @@ public class RunP1MEMachine extends GhidraScript {
             writtenBytes.restore(checkpoint.writtenCells, checkpoint.writtenWords);
             traceLostAddress = checkpoint.traceLostAddress;
             busInitiator = checkpoint.busInitiator;
-            memoryAccesses.restoreCounters(checkpoint.memoryCounters);
+            memoryAccesses.restoreCount(checkpoint.memoryCount);
             deviceEvents.restoreCounters(checkpoint.eventCounters);
         }
 
         void beginTrial(boolean captureRows, List<String> eventKinds) throws IOException {
-            memoryAccesses.beginTrial(captureRows && eventKinds == null, null);
+            memoryAccesses.beginTrial(captureRows && eventKinds == null);
             deviceEvents.beginTrial(captureRows, eventKinds);
-            instructionRows.beginTrial();
+            if (instructionRows != null) instructionRows.beginTrial();
             compareOperands.beginTrial();
             tableIndices.beginTrial();
         }
@@ -2584,7 +3078,7 @@ public class RunP1MEMachine extends GhidraScript {
         JsonObject endTrial() throws IOException {
             memoryAccesses.endTrial();
             JsonObject eventKindCounts = deviceEvents.endTrial();
-            instructionRows.endTrial();
+            if (instructionRows != null) instructionRows.endTrial();
             compareOperands.endTrial();
             tableIndices.endTrial();
             return eventKindCounts;
@@ -12992,7 +13486,7 @@ public class RunP1MEMachine extends GhidraScript {
         if (scenario.capture_rows != null || scenario.capture_event_kinds != null) {
             boolean captureRows = scenario.capture_rows == null || scenario.capture_rows;
             trace.memoryAccesses.configureScenarioCapture(
-                captureRows && scenario.capture_event_kinds == null, null);
+                captureRows && scenario.capture_event_kinds == null);
             trace.deviceEvents.configureScenarioCapture(captureRows, scenario.capture_event_kinds);
         }
         model.attach(emulator);
@@ -13362,7 +13856,8 @@ public class RunP1MEMachine extends GhidraScript {
 
     private void writeInstructionSpool(Path path, Trace trace) throws IOException {
         // Feed Python's drcov writer without decoding the JSON instruction trace.
-        trace.instructionRows.writeCompact(path);
+        if (trace.instructionRows == null) Files.write(path, new byte[0]);
+        else trace.instructionRows.writeCompact(path);
     }
 
     private void writeVerdict(JsonWriter writer, JsonObject report, boolean passed,

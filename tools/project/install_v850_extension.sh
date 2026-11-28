@@ -31,7 +31,7 @@ PATCH_MODULE="$PATCH_BUILD/EmulationSymbolsCache"
 PATCH_CLASS="$PATCH_MODULE/bin/main/ghidra/pcode/exec/SymbolsCache.class"
 PATCH_SOURCE_SHA256=$(shasum -a 256 \
   "$PATCH_ROOT/src/ghidra/pcode/exec/SymbolsCache.java" | awk '{print $1}')
-RUNTIME_SOURCE_SHA256=$(_ghidra_p1me_runtime_source_sha "$ROOT")
+RUNTIME_SOURCE_SHA256=$(python3 "$ROOT/tools/project/fingerprint_processor.py" --p1me-runtime-source-sha256)
 WINDOWGRAPH_CACHE="$BUILD_CACHE/p1me-windowgraph"
 
 GHIDRA_VERSION=$(awk -F= '$1 == "application.version" { print $2 }' "$GHIDRA_HOME/Ghidra/application.properties")

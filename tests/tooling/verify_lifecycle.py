@@ -135,6 +135,20 @@ check(
     result.stderr,
 )
 
+with tempfile.TemporaryDirectory() as td:
+    project = Path(td) / "work '$x'\\backslash\nsecond line"
+    result = run(
+        ["bash", str(REPO / "tools" / "g"), "session-status", "--json"],
+        env={"GHIDRA_PROJECT": str(project)},
+        timeout=10,
+    )
+    check(
+        "wrapper settings preserve special characters in project paths",
+        result.returncode == 0
+        and json.loads(result.stdout)["project"]["path"] == str(project.resolve()),
+        result.stderr,
+    )
+
 # tools/g must never recursively delete an arbitrary override merely because it
 # does not contain this project's .rep directory.
 with tempfile.TemporaryDirectory() as td:

@@ -280,9 +280,12 @@ trace flush. `step_wall_nanoseconds` also includes trial setup and register
 reporting. Checkpoint restore is reported separately as `restore_nanoseconds`;
 neither trial timer includes final JSON serialization.
 
-Memory and device-event rows are captured by default. Set `"capture_rows": false`
-at the scenario top level or on an individual trial to omit row capture while
-retaining checks, fault reporting, and any requested instruction trace.
+Memory and device-event rows are captured by default. Memory accesses and
+`alias-write` events are recorded in compact binary chunks and formatted directly
+to the report on export (spilling binary chunks only past 1,048,576 rows); other
+device-event rows spill to disk after their first 64 KiB. Set `"capture_rows": false`
+at the scenario or trial level to omit rows while retaining checks, faults, and
+any requested instruction trace.
 Alternatively, set `capture_event_kinds` (top level or per trial) to retain all
 device-event counts, rows for the listed event kinds in execution order, and no
 memory rows. An empty list retains counts only.
@@ -302,11 +305,12 @@ default (`"engine": "jit"`). Select the reference interpreter with
 not specify an engine. Both engines use the same bus checks, device model,
 instruction-boundary scheduling, checkpoint, and trace contracts.
 
-The JIT interprets cold p-code (`ScalarOp` / `PcodeEmulator`) and compiles hot
-instruction shapes and fused basic blocks (including self-looping blocks with
-register promotion) to native C via the `windowgraph` runner. Native execution
-stays active under row capture and `--instruction-trace`, with structured C-side
-logging and 64-byte code-line invalidation. For native acceleration on supported
+The JIT interprets cold p-code (`ScalarOp` / `PcodeEmulator`). On a recognized
+loop it queues the observed instruction shapes together for native compilation.
+The `windowgraph` runner executes single sites and fused blocks. A jump through
+a register can stay in the block while it still targets the admitted loop head.
+Native execution stays active under row capture and `--instruction-trace`, with
+structured C-side logging and 64-byte code-line invalidation. For native acceleration on supported
 64-bit little-endian macOS and Linux hosts, install a C compiler. The
 [processor installer](../../tools/project/install_v850_extension.sh) builds the
 Ghidra 12.2 runtime overlay from `Emulation-src.zip` and

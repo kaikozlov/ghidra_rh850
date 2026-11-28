@@ -103,40 +103,23 @@ if [[ "$USER_SUBCMD" == "project" ]]; then
   exit 2
 fi
 
-ANALYSIS_TARGET="${GHIDRA_ANALYSIS_TARGET:-$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["default_target"])' "$ROOT/data/analysis_targets.json")}"
-TARGET_FIELD() { python3 "$ROOT/tools/project/analysis_target.py" "$ANALYSIS_TARGET" --field "$1"; }
-PROJECT_NAME=$(TARGET_FIELD project_name)
-PROGRAM_NAME=$(TARGET_FIELD program_name)
-SNAPSHOT_DIR="$ROOT/$(TARGET_FIELD snapshot_dir)"
-DEFAULT_PROJECT_DIR="$ROOT/$(TARGET_FIELD work_dir)"
-PROJECT_DIR="${GHIDRA_PROJECT:-$DEFAULT_PROJECT_DIR}"
-DAEMON_MAX_HEAP="$(TARGET_FIELD daemon_max_heap 2>/dev/null || true)"
+# Resolve all settings from one registry read. A failed resolver cannot supply
+# the complete record, so fail before bootstrapping or touching the project.
+if ! {
+  IFS= read -r -d '' PROJECT_NAME &&
+  IFS= read -r -d '' PROGRAM_NAME &&
+  IFS= read -r -d '' SNAPSHOT_DIR &&
+  IFS= read -r -d '' ABS_PROJECT_DIR &&
+  IFS= read -r -d '' COMMITTED_PROJECTS_ROOT &&
+  IFS= read -r -d '' DAEMON_MAX_HEAP
+} < <(python3 "$ROOT/tools/project/analysis_target.py" --wrapper-settings -- "${GHIDRA_ANALYSIS_TARGET:-}"); then
+  exit 1
+fi
 if [[ -n "$DAEMON_MAX_HEAP" ]]; then
   export GHIDRA_HEADLESS_MAXMEM="$DAEMON_MAX_HEAP"
 fi
 
-# --- Canonicalize PROJECT_DIR -------------------------------------------------
-
-ABS_PROJECT_DIR=$(python3 - "$PROJECT_DIR" <<'PY'
-from pathlib import Path
-import sys
-
-print(Path(sys.argv[1]).expanduser().resolve(strict=False))
-PY
-)
 DAEMON_RE="AnalyzeHeadless.*${ABS_PROJECT_DIR}.*${PROJECT_NAME}"
-SNAPSHOT_DIR=$(python3 - "$SNAPSHOT_DIR" <<'PY'
-from pathlib import Path
-import sys
-print(Path(sys.argv[1]).expanduser().resolve(strict=False))
-PY
-)
-COMMITTED_PROJECTS_ROOT=$(python3 - "$ROOT/projects" <<'PY'
-from pathlib import Path
-import sys
-print(Path(sys.argv[1]).resolve(strict=False))
-PY
-)
 
 # shellcheck disable=SC1091
 source "$ROOT/tools/lib/project_marker.sh"

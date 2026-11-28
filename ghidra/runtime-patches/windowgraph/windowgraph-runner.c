@@ -5,8 +5,11 @@ int WINDOWGRAPH_ABI(void) { return 0; }
 
 typedef int (*guest)(struct ctx*, uint64_t*, uint8_t*, uint8_t*);
 
-/* The location field is followed by the flow and stop bits in op[2]. */
-enum { LOC_SHIFT = 40, LOC_MASK = (1u << 22) - 1, LOC_FLOW = 1u << 22 };
+static inline unsigned block_self_result(uint64_t hdr, uint64_t info) {
+    unsigned edge = (unsigned)((hdr >> 32) & 3u);
+    /* Without a static self edge, only a validated indirect backedge can loop. */
+    return edge == 3u ? (uint32_t)(info & 0xFFFFFFu) + GUEST_DYNAMIC : edge;
+}
 
 int window_run(int loc, int start, int limit, uint64_t *code, int32_t *index, uint64_t *ctl,
         uint64_t *written, const _Atomic int *machine, const _Atomic int *thread,
@@ -20,9 +23,12 @@ int window_run(int loc, int start, int limit, uint64_t *code, int32_t *index, ui
     int recent_start = (int)ctl[CTL_RECENT_START];
     start += recent_start;
     limit += recent_start;
+    uint32_t bus_limit = (uint32_t)ctl[CTL_BUS_LOG_LIMIT];
+    if (bus_limit > MAX_BUS_LOG) bus_limit = MAX_BUS_LOG;
     struct ctx s = {.words = ctl, .memory = memory, .code = code, .index = index,
         .machine_stop = machine, .thread_stop = thread, .written = written,
-        .retire_flags = (unsigned)ctl[CTL_RETIRE_FLAGS], .bus_log = bus_log};
+        .retire_flags = (unsigned)ctl[CTL_RETIRE_FLAGS], .bus_log = bus_log,
+        .bus_log_limit = bus_limit};
     if (memory) {
         uint64_t valid = ctl[CTL_CACHE_VALID];
         if (valid & 1) {
@@ -71,7 +77,6 @@ int window_run(int loc, int start, int limit, uint64_t *code, int32_t *index, ui
     unsigned reason = EXIT_BUDGET;
     if (loc < 0 || (uint64_t)loc >= total) return -2;
     if (i == limit) goto done;
-    if (__builtin_expect(suspended(&s), 0)) { reason = EXIT_SUSPEND; goto done; }
     int32_t pos = index[loc];
     uint64_t *op;
 resolve:
@@ -82,8 +87,11 @@ resolve:
     }
     if (__builtin_expect(suspended(&s), 0)) { reason = EXIT_SUSPEND; goto done; }
     op = code + pos;
+    goto dispatch;
     for (;;) {
         if (__builtin_expect(((i & 63) == 0) && suspended(&s), 0)) { reason = EXIT_SUSPEND; break; }
+        /* Resolved links already polled this instruction boundary. */
+dispatch:;
         const uint64_t fn = op[0], info = op[2];
         const unsigned key = (unsigned)(info >> LOC_SHIFT) & ~LOC_FLOW;
         if (!fn) {
@@ -115,7 +123,7 @@ resolve:
             const uint64_t *meta = op + HEADER + 1;
             if (__builtin_expect(check_buf && (
                     ctl[CTL_WRITE_COUNT] >= MAX_WRITE_MISSES - 32 ||
-                    s.bus_log_count >= MAX_BUS_LOG - 32 ||
+                    (log_bus_active && (bus_limit <= 32 || s.bus_log_count >= bus_limit - 32)) ||
                     exec_dirty_count > MAX_EXEC_DIRTY - blk_k), 0)) {
                 ctl[CTL_NEXT_LOC] = key & LOC_MASK;
                 reason = EXIT_FLUSH;
@@ -125,7 +133,6 @@ resolve:
             s.cur_inst = (uint32_t)(i - start);
             s.block_budget = (uint32_t)(limit - i);
             s.block_retired = 0;
-            s.block_exit_idx = 0;
             const int edge = ((guest)(uintptr_t)fn)(&s, op + HEADER + 2 + blk_k, registers, unique);
             const uint32_t ret = s.block_retired;
             if (ret > 0) {
@@ -154,7 +161,7 @@ resolve:
             if (edge == GUEST_BLOCK_FLUSH) {
                 if (ret > 0) {
                     last_info = meta[blk_k - 1] & 0xFFFFFFu;
-                    last_edge = (unsigned)((hdr >> 32) & 3u);
+                    last_edge = block_self_result(hdr, info);
                 }
                 ctl[CTL_NEXT_LOC] = key & LOC_MASK;
                 reason = EXIT_FLUSH;
@@ -163,7 +170,7 @@ resolve:
             if (edge == GUEST_BLOCK_YIELD) {
                 if (ret > 0) {
                     last_info = meta[blk_k - 1] & 0xFFFFFFu;
-                    last_edge = (unsigned)((hdr >> 32) & 3u);
+                    last_edge = block_self_result(hdr, info);
                 }
                 if (i == limit) { reason = EXIT_BUDGET; break; }
                 if (suspended(&s)) { reason = EXIT_SUSPEND; break; }
@@ -183,7 +190,7 @@ resolve:
                         last_edge = 0;
                     } else {
                         last_info = meta[blk_k - 1] & 0xFFFFFFu;
-                        last_edge = (unsigned)((hdr >> 32) & 3u);
+                        last_edge = block_self_result(hdr, info);
                     }
                 }
                 if (edge == GUEST_BUS_MISS) {
@@ -223,7 +230,7 @@ resolve:
         }
         if (__builtin_expect(check_buf && (
                 ctl[CTL_WRITE_COUNT] >= MAX_WRITE_MISSES - MAX_STACK_WORDS ||
-                s.bus_log_count >= MAX_BUS_LOG - MAX_STACK_WORDS ||
+                (log_bus_active && (bus_limit <= MAX_STACK_WORDS || s.bus_log_count >= bus_limit - MAX_STACK_WORDS)) ||
                 trace_count >= MAX_TRACE_LOG ||
                 exec_dirty_count >= MAX_EXEC_DIRTY), 0)) {
             ctl[CTL_NEXT_LOC] = key & LOC_MASK;

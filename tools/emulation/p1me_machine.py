@@ -35,10 +35,6 @@ class P1MEMachineError(RuntimeError):
     pass
 
 
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def _absolute_input(path: Path, *, base: Path | None = None) -> Path:
     if path.is_absolute():
         return path.resolve()
@@ -964,12 +960,13 @@ def _target_contract(target_name: str) -> dict[str, Any]:
 
 def _load_model() -> tuple[dict[str, Any], str]:
     try:
-        model = json.loads(MODEL.read_text(encoding="utf-8"))
+        model_bytes = MODEL.read_bytes()
+        model = json.loads(model_bytes.decode("utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise P1MEMachineError(f"cannot load generated machine model: {exc}") from exc
     if model.get("schema") != MODEL_SCHEMA:
         raise P1MEMachineError("generated machine model schema drift")
-    return model, _sha256(MODEL)
+    return model, hashlib.sha256(model_bytes).hexdigest()
 
 def _write_drcov(
     report: dict[str, Any],
@@ -1072,10 +1069,9 @@ def _failure_summary(report: dict[str, Any]) -> str:
     return "; ".join(pieces)
 
 
-def _machine_command(target: str, contract_path: Path, batch_report: Path) -> list[str]:
+def _machine_command(contract_path: Path, batch_report: Path) -> list[str]:
     return [
-        str(ROOT / "tools" / "gtarget"), target,
-        "script", "run", str(SCRIPT), "--",
+        str(ROOT / "tools" / "g"), "script", "run", str(SCRIPT), "--",
         str(contract_path),
         str(batch_report),
     ]
@@ -1111,8 +1107,11 @@ def _execute(
         contract_path = tmp_path / "run-contract.json"
         batch_report_path = tmp_path / "batch-report.json"
         contract_path.write_text(json.dumps(contract, separators=(",", ":")), encoding="utf-8")
-        command = _machine_command(target_name, contract_path, batch_report_path)
+        command = _machine_command(contract_path, batch_report_path)
         environment = os.environ.copy()
+        # The contract has already resolved the target. Keep tools/g's project
+        # guards and environment setup without validating again via tools/gtarget.
+        environment["GHIDRA_ANALYSIS_TARGET"] = target["name"]
         environment.setdefault("GHIDRA_CLI_READ_TIMEOUT", "0")
         if any(scenario["engine"] == "jit" for scenario in scenarios):
             # Extra HotSpot compiler threads for the Java-side paths (interpreted p-code,
@@ -1264,20 +1263,40 @@ def run(
     *,
     instruction_trace: bool = False,
 ) -> dict[str, Any]:
-    batch = _execute(
-        target_name, [scenario_path],
-        instruction_trace=instruction_trace,
-    )
-    report = batch["reports"][0]
     report_path = _absolute_input(report_path)
     report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.unlink(missing_ok=True)
+    output_row: dict[str, str] = {"report": str(report_path)}
+    trace_path: Path | None = None
+    drcov_path: Path | None = None
     if instruction_trace:
+        trace_path = report_path.with_name(f".{Path(scenario_path).stem}.instructions.bin")
         drcov_path = report_path.with_name(f"{Path(scenario_path).stem}.drcov")
-        _write_drcov(report, _target_contract(target_name), drcov_path)
-        report["drcov_path"] = str(drcov_path)
-    with report_path.open("w", encoding="utf-8") as output:
-        json.dump(report, output, indent=2)
-        output.write("\n")
+        trace_path.unlink(missing_ok=True)
+        drcov_path.unlink(missing_ok=True)
+        output_row["instruction_spool"] = str(trace_path)
+        output_row["drcov_path"] = str(drcov_path)
+    try:
+        manifest = _execute(
+            target_name, [scenario_path],
+            instruction_trace=instruction_trace,
+            report_outputs=[output_row],
+        )
+        verdicts = manifest.get("reports")
+        if not isinstance(verdicts, list) or len(verdicts) != 1 or not report_path.is_file():
+            raise P1MEMachineError(f"machine did not spool trial report: {report_path}")
+        if instruction_trace:
+            assert trace_path is not None and drcov_path is not None
+            _write_drcov_instructions(
+                _spooled_instructions(trace_path),
+                _target_contract(target_name),
+                drcov_path,
+            )
+    finally:
+        if trace_path is not None:
+            trace_path.unlink(missing_ok=True)
+    with report_path.open(encoding="utf-8") as stream:
+        report = json.load(stream)
     report["report_path"] = str(report_path)
     if not report.get("passed"):
         raise P1MEMachineError(_failure_summary(report))

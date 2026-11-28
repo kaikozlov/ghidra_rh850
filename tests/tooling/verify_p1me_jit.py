@@ -373,6 +373,11 @@ def _verify_native_isa_and_blocks(root: Path, schema: str) -> None:
     )
     # 5. Tight 4-inst loop for mid-block stop & mid-block budget exit parity
     loop4_code = add_imm5(12, 1) + st_w(12, 11, 0) + add_imm5(10, -1) + bnz(-8) + nop
+    # The jump target changes inside the guest after more reads than fit in one native log.
+    targets = 0xFEDE9000
+    visits = 4101
+    indirect = ld_w(7, 0, 31) + add_imm5(7, 4) + jmp(31)
+    exit_pc = base + len(indirect)
 
     cases = [
         {
@@ -468,6 +473,22 @@ def _verify_native_isa_and_blocks(root: Path, schema: str) -> None:
                 {"name": "r12", "kind": "register", "register": "r12", "equals": "1"},
             ],
         },
+        {
+            "schema": schema, "name": "changing-indirect-backedge",
+            "entry": {"role": "jump-table-loop", "scope": "resolved-address", "address": hex(base)},
+            "gpr_fill": "0", "registers": {"r7": hex(targets)},
+            "memory": [
+                {"address": hex(base), "hex": (indirect + nop).hex(),
+                 "evidence": "ld.w [r7],lp; add 4,r7; jmp [lp]"},
+                {"address": hex(targets),
+                 "hex": (struct.pack("<I", base) * (visits - 1) + struct.pack("<I", exit_pc)).hex(),
+                 "evidence": "The final word redirects the indirect jump."},
+            ],
+            "max_instructions": 3 * visits + 1, "stop_addresses": [hex(exit_pc)],
+            "expected_termination": "stop-address",
+            "checks": [{"kind": "register", "name": "final-pointer", "register": "r7",
+                        "equals": hex(targets + 4 * visits)}],
+        },
     ]
     paths = []
     for case in cases:
@@ -482,11 +503,97 @@ def _verify_native_isa_and_blocks(root: Path, schema: str) -> None:
         for key in ("final_pc", "termination_reason", "fault", "instruction_count",
                     "recent_pcs", "unique_instruction_addresses", "checks"):
             assert plain.get(key) == jit.get(key), (plain["scenario"], key)
-        assert jit["memory_accesses"] == [] and jit["device_events"] == [], jit["scenario"]
+        if jit["scenario"] == "changing-indirect-backedge-jit":
+            assert jit["memory_accesses"] == plain["memory_accesses"]
+            assert [(r["instruction"], int(r["address"], 0)) for r in jit["memory_accesses"]] == [
+                (3 * i, targets + 4 * i) for i in range(visits)
+            ]
+        else:
+            assert jit["memory_accesses"] == [] and jit["device_events"] == [], jit["scenario"]
         if plain["instruction_count"] >= 500:
             assert jit["jit_template_instructions"] >= plain["instruction_count"] // 2, (
                 jit["scenario"], jit["jit_template_instructions"], plain["instruction_count"]
             )
+
+
+def _verify_binary_capture_boundaries(root: Path, schema: str) -> None:
+    """Verify interleaved binary/JSON event segments, alias projection, and the 1M memory-row cap."""
+    # Interleaved alias-write -> external JSON event -> alias-write across checkpoint/restore.
+    code = "27370100673701007f00"  # ld.w 0[r7],r6; st.w r6,0[r7]; jmp [lp]
+    base = {
+        "schema": schema, "entry": {"role": "alias-interleave", "scope": "resolved-address",
+                                    "address": "0xFEBE0000"},
+        "gpr_fill": "0", "registers": {"r7": "0xFEBE0100", "lp": "0xFEBE0000"},
+        "memory": [
+            {"address": "0xFEBE0000", "hex": code, "evidence": "Mirrored load/store loop."},
+            {"address": "0xFEBE0100", "hex": "78563412", "evidence": "Initial word."},
+        ],
+        "max_instructions": 2500, "stop_addresses": [], "expected_termination": "instruction-budget",
+        "checks": [],
+        "steps": [
+            {"kind": "checkpoint", "name": "cp", "after_instructions": 9},
+            {"kind": "trial", "name": "interleaved", "max_instructions": 600, "stop_addresses": [],
+             "events": [{"kind": "memory-write", "address": "0xFEBE0100", "data_hex": "efbeadde",
+                         "after_instructions": 300, "evidence": "Mid-loop JSON event."}],
+             "checks": [{"name": "updated", "kind": "register", "register": "r6", "equals": "0xdeadbeef"}]},
+            {"kind": "restore", "checkpoint": "cp"},
+            {"kind": "trial", "name": "alias-only", "max_instructions": 600, "stop_addresses": [],
+             "capture_event_kinds": ["alias-write"], "events": [],
+             "checks": [{"name": "restored", "kind": "register", "register": "r6", "equals": "0x12345678"}]},
+        ],
+    }
+    paths = []
+    for engine in ("plain", "jit"):
+        path = root / f"binary-interleave-{engine}.json"
+        path.write_text(json.dumps({**base, "name": path.stem, "engine": engine}))
+        paths.append(path)
+    plain, jit = _execute(TARGET, paths)["reports"]
+    for report in (plain, jit):
+        assert report["passed"], _failure_summary(report)
+    assert jit["jit_compiled_instructions"] > 0
+    for key in ("memory_accesses", "device_events", "trace_lost_address"):
+        assert jit[key] == plain[key], key
+    for a, b in zip(plain["checkpointing"]["trials"], jit["checkpointing"]["trials"], strict=True):
+        for key in ("memory_rows", "event_rows", "event_kind_counts"):
+            assert a.get(key) == b.get(key), (a["name"], key)
+    interleaved_kinds = [r["kind"] for r in jit["checkpointing"]["trials"][0]["event_rows"]]
+    assert "external-memory-write" in interleaved_kinds
+    mid = interleaved_kinds.index("external-memory-write")
+    assert mid > 0 and interleaved_kinds[mid - 1] == "alias-write" and interleaved_kinds[mid + 1] == "alias-write"
+
+    # Cross the 1,048,576 memory-row cap inside native execution: memory rows stop at 1,048,576,
+    # alias-writes keep accumulating, and writing an uncovered address after the cap sets trace_lost_address.
+    cap_path = root / "memory-row-cap-jit.json"
+    cap_report = root / "memory-row-cap-jit.report.json"
+    cap_scenario = {
+        "schema": schema, "name": "memory-row-cap-jit", "engine": "jit",
+        "entry": {"role": "cap-loop", "scope": "resolved-address", "address": "0xFEBE0000"},
+        "gpr_fill": "0", "registers": {"r7": "0xFEBE0100", "lp": "0xFEBE0000"},
+        "memory": [
+            {"address": "0xFEBE0000", "hex": code, "evidence": "Mirrored load/store loop."},
+            {"address": "0xFEBE0100", "hex": "78563412", "evidence": "Initial word."},
+            {"address": "0xFEBE0140", "hex": "00000000", "evidence": "Post-cap uncovered word."},
+        ],
+        "events": [{"kind": "memory-write", "address": "0xFEBE0004", "data_hex": "67374100",
+                    "after_instructions": 1_572_900,
+                    "evidence": "Rewrite st.w r6,0[r7] to st.w r6,0x40[r7] after cap."}],
+        "max_instructions": 1_572_960, "stop_addresses": [], "expected_termination": "instruction-budget",
+        "checks": [
+            {"name": "r6-ok", "kind": "register", "register": "r6", "equals": "0x12345678"},
+            {"name": "uncovered-stored", "kind": "memory", "address": "0xFEBE0140",
+             "size": 4, "equals_hex": "78563412"},
+        ],
+    }
+    cap_path.write_text(json.dumps(cap_scenario))
+    manifest = _execute(TARGET, [cap_path], report_outputs=[{"report": str(cap_report)}])
+    assert manifest["reports"][0]["passed"], manifest
+    raw = cap_report.read_bytes()
+    assert b'"trace_lost_address":true' in raw
+    reads = raw.count(b'"kind":"read"')
+    writes = raw.count(b'"kind":"write"')
+    aliases = raw.count(b'"kind":"alias-write"')
+    assert reads + writes == 1 << 20, (reads, writes, reads + writes)
+    assert aliases == 1_572_960 // 3, aliases
 
 
 def main() -> None:
@@ -677,6 +784,7 @@ def main() -> None:
         _verify_hot_divisor_change(root, loop["schema"])
         _verify_event_projection(root, loop["schema"])
         _verify_native_isa_and_blocks(root, loop["schema"])
+        _verify_binary_capture_boundaries(root, loop["schema"])
         _verify_cli_reports(root, loop)
         print(f"PASS {len(fixtures)} interpreter/JIT differential cases and hot overlay/restore; "
               f"{jit['jit_compiled_instructions']} loop instructions retired in generated code")
