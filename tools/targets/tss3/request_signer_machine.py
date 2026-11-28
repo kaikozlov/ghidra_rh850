@@ -7,12 +7,17 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tools.targets.tss3.builders.build_tss3_request_signer import CONFIG_BASE, CONFIG_FIELDS
-from tsk.ram_runtime.tss3_request_signer import SAFE_APPLICATION, build_request
-from tsk.ram_runtime.tss3_request_signer_contract import HELPER_TRANSIT_BASE
 from tools import REPO_ROOT
 from tools.emulation.p1me_machine import run_many
 from tools.project.analysis_target import target as resolve_target
+from tools.targets.tss3.builders.build_tss3_request_signer import (
+    CONFIG_BASE,
+    CONFIG_FIELDS,
+    RESOLVER_OUTPUT_BASE,
+    STAGING_BASE,
+)
+from tsk.ram_runtime.tss3_request_signer import SAFE_APPLICATION, build_request
+from tsk.ram_runtime.tss3_request_signer_contract import HELPER_TRANSIT_BASE
 
 SCHEMA = "rh850-p1me-machine-scenario-v2"
 REPORT_SCHEMA = "tss3-request-signer-machine-verification-v1"
@@ -1327,10 +1332,236 @@ def _icus_scenarios(contract: dict[str, Any]) -> list[dict[str, Any]]:
     return [submit, input_callback, output_callback]
 
 
+def _stage_scenarios(
+    contract: dict[str, Any], *, staging_path: Path, staging: dict[str, Any],
+    resident_path: Path, helper_path: Path,
+) -> list[dict[str, Any]]:
+    """Execute the built self-resolving stage on exact CodeFlash.
+
+    The stage scans CodeFlash, writes the boot/config handoff, runs the stock
+    boot calls, and copies the resident and helper. The stock boot callees and
+    the resident entry are stop addresses; the resident is covered from its
+    own entry by the GNU simulation and the helper by the scenarios below.
+    """
+    staging_path = staging_path.resolve()
+    artifact = {
+        "address": _hx(STAGING_BASE),
+        "path": str(staging_path),
+        "sha256": hashlib.sha256(staging_path.read_bytes()).hexdigest(),
+        "executable": True,
+        "evidence": "current built self-resolving stage",
+    }
+    config = b"".join(
+        int(contract["runtime_config"][name]).to_bytes(4, "little") for name in CONFIG_FIELDS
+    )
+    boot_calls = contract["boot_calls"]
+    stock_boot = int(contract["boot"]["boot_application_handoff"], 16)
+    install = int(staging["install"], 16)
+    handoff = int(staging["resident_handoff"], 16)
+    stock_handoff = int(staging["stock_handoff"], 16)
+    fail_loop = int(staging["fail_loop"], 16)
+    baseline = {
+        "address": _hx(LOCAL_RAM),
+        "size": LOCAL_RAM_SIZE,
+        "fill": 0xA5,
+        "evidence": "scenario-owned nonzero LocalRAM baseline",
+    }
+    preserved = (23, *range(25, 30))
+
+    resolver = _scenario(
+        name="tss3-dynamic-stage-resolves-boot-handoff",
+        entry=_resolved("built-self-resolving-stage", STAGING_BASE),
+        contract=contract,
+        max_instructions=60_000_000,
+        stop=boot_calls[0],
+        registers={"r10": 0x5A00000A, **{f"r{reg}": 0x5A000000 | reg for reg in preserved}},
+        memory=[baseline],
+        checks=[
+            {
+                "name": "stage reaches the first stock boot call",
+                "kind": "register",
+                "register": "PC",
+                "equals": _hx(boot_calls[0]),
+            },
+            {
+                "name": "on-device resolver reports success",
+                "kind": "register",
+                "register": "r10",
+                "equals": "0",
+            },
+            {
+                "name": "stage loads the first boot target",
+                "kind": "register",
+                "register": "r12",
+                "equals": _hx(boot_calls[0]),
+            },
+            {
+                "name": "stage walks the five boot targets from their first word",
+                "kind": "register",
+                "register": "r20",
+                "equals": _hx(RESOLVER_OUTPUT_BASE),
+            },
+            {
+                "name": "stage runs five boot calls",
+                "kind": "register",
+                "register": "r21",
+                "equals": "5",
+            },
+            {
+                "name": "stage releases its resolver stack word",
+                "kind": "register",
+                "register": "sp",
+                "equals": _hx(STACK),
+            },
+            {
+                "name": "resolver reports the stock boot handoff through the stack word",
+                "kind": "memory",
+                "address": _hx(STACK - 8),
+                "size": 4,
+                "equals_hex": _le(stock_boot, 4),
+            },
+            {
+                "name": "on-device resolver writes the five boot targets",
+                "kind": "memory",
+                "address": _hx(RESOLVER_OUTPUT_BASE),
+                "size": 20,
+                "equals_hex": "".join(_le(target, 4) for target in boot_calls),
+            },
+            {
+                "name": "on-device resolver writes the host-resolved runtime config",
+                "kind": "memory",
+                "address": _hx(CONFIG_BASE),
+                "size": len(config),
+                "equals_hex": config.hex(),
+            },
+            *(
+                {
+                    "name": f"resolver preserves caller r{reg}",
+                    "kind": "register",
+                    "register": f"r{reg}",
+                    "equals": _hx(0x5A000000 | reg),
+                }
+                for reg in preserved
+            ),
+        ],
+    )
+    resident = resident_path.read_bytes()
+    helper = helper_path.read_bytes()
+    copies = _scenario(
+        name="tss3-dynamic-stage-installs-resident-and-helper",
+        entry=_resolved("built-stage-install", install),
+        contract=contract,
+        max_instructions=20000,
+        stop=handoff,
+        registers={"r10": 0},
+        memory=[baseline],
+        checks=[
+            {
+                "name": "install hands control to the resident entry",
+                "kind": "register",
+                "register": "PC",
+                "equals": _hx(handoff),
+            },
+            {
+                "name": "install keeps the validity result",
+                "kind": "register",
+                "register": "r10",
+                "equals": "0",
+            },
+            {
+                "name": "install keeps the stack",
+                "kind": "register",
+                "register": "sp",
+                "equals": _hx(STACK),
+            },
+            {
+                "name": "install copies the resident with its fetch guard",
+                "kind": "memory",
+                "address": _hx(contract["memory"]["state_base"]),
+                "size": len(resident),
+                "equals_hex": resident.hex(),
+            },
+            {
+                "name": "install copies the GlobalRAM helper with its fetch guard",
+                "kind": "memory",
+                "address": _hx(HELPER_TRANSIT_BASE),
+                "size": len(helper),
+                "equals_hex": helper.hex(),
+            },
+            {
+                "name": "install publishes the resident",
+                "kind": "sync-count",
+                "operation": "SYNCP",
+                "equals": "2",
+            },
+            {
+                "name": "install publishes the helper",
+                "kind": "sync-count",
+                "operation": "SYNCI",
+                "equals": "2",
+            },
+        ],
+    )
+    handoff_jump = _scenario(
+        name="tss3-dynamic-stage-returns-to-stock-boot",
+        entry=_resolved("built-stage-stock-handoff", stock_handoff),
+        contract=contract,
+        max_instructions=100,
+        stop=boot_calls[0],
+        registers={"r22": stock_boot, "r10": 0x5A00000A},
+        memory=[],
+        checks=[
+            {
+                "name": "stock handoff reaches the stock boot calls",
+                "kind": "register",
+                "register": "PC",
+                "equals": _hx(boot_calls[0]),
+            },
+            {
+                # The stock entry's `prepare {r29, lp}, 1` owns the next 12 bytes.
+                "name": "stock handoff leaves the stack to the stock prologue",
+                "kind": "register",
+                "register": "sp",
+                "equals": _hx(STACK - 12),
+            },
+            {
+                "name": "stock handoff preserves r10",
+                "kind": "register",
+                "register": "r10",
+                "equals": "0x5A00000A",
+            },
+        ],
+    )
+    stranded = _scenario(
+        name="tss3-dynamic-stage-stays-put-without-stock-boot",
+        entry=_resolved("built-stage-stock-handoff", stock_handoff),
+        contract=contract,
+        max_instructions=64,
+        stop=boot_calls[0],
+        registers={"r22": 0xFFFFFFFF},
+        memory=[],
+        checks=[{
+            "name": "stage without a stock entry stays in its fail loop",
+            "kind": "register",
+            "register": "PC",
+            "equals": _hx(fail_loop),
+        }],
+    )
+    stranded["expected_termination"] = "instruction-budget"
+    for scenario in (resolver, copies, handoff_jump, stranded):
+        scenario["artifacts"] = [artifact]
+    return [resolver, copies, handoff_jump, stranded]
+
+
 def request_signer_machine_scenarios(
     contract: dict[str, Any], *, helper_path: Path, trampoline: int,
+    staging_path: Path, staging: dict[str, Any], resident_path: Path,
 ) -> list[dict[str, Any]]:
     return [
+        *_stage_scenarios(
+            contract, staging_path=staging_path, staging=staging,
+            resident_path=resident_path, helper_path=helper_path,
+        ),
         _shadow_copy_scenario(contract),
         _tauj_scenario(contract),
         _freshness_scenario(contract),
@@ -1381,6 +1612,9 @@ def verify_request_signer_target(
     target: str,
     contract: dict[str, Any],
     helper_path: Path,
+    staging_path: Path,
+    staging: dict[str, Any],
+    resident_path: Path,
     output_dir: Path,
 ) -> dict[str, Any]:
     output_dir = output_dir.resolve()
@@ -1390,6 +1624,7 @@ def verify_request_signer_target(
     trampoline = _helper_trampoline(target, contract["codeflash_sha256"])
     scenarios = request_signer_machine_scenarios(
         contract, helper_path=helper_path, trampoline=trampoline,
+        staging_path=staging_path, staging=staging, resident_path=resident_path,
     )
     paths: list[Path] = []
     for scenario in scenarios:

@@ -642,7 +642,8 @@ tools/toyota ram list corolla
 
 The maintained payload is `tss3-request-signer`. One self-selecting payload
 binary implements the four-frame classic-CAN contract for every registered
-Camry, Crown, and Corolla H/F target. Target builds retain separate metadata
+Camry, Crown, and Corolla H/F target and for the unregistered Sienna
+`8965B4512000` dump. Target builds retain separate metadata
 for host bus/F181 binding, but their default payload SHA-256 is identical.
 
 The maintained helper and foreground scheduler are freestanding C:
@@ -664,7 +665,8 @@ It links readonly constants into the copied
 code, rejects writable globals and relocations, checks C layouts against the
 host config, and enforces both code-plus-fetch-guard budgets and Corolla's
 reclaimed entry prefix. It also rejects missing/unbounded compiler stack reports
-or summed own C frames above **0 bytes for the resident / 24 bytes for the helper**.
+or summed own C frames above **0 bytes for the resident / 24 bytes for the helper
+/ 288 bytes for the staging resolver**.
 Metadata `stack_frames` reports bytes per C function.
 Onboarding checks the resident's actual
 SP at helper entry through both fallback and idle paths.
@@ -707,18 +709,20 @@ from that dump. Components are reported independently as `resolved`,
 It then builds one target-independent 4-KiB authenticated payload. The staging
 code scans the active 1-MiB CodeFlash for unique boot, startup, foreground, RX,
 freshness, command-five, lower-CAN, diagnostic-Tx/class/resource, and
-memory-layout roles; writes the resolved 33-word boot/config handoff to retained
-RAM; and stops before any boot call or RAM installation when a role is missing
-or ambiguous. No software ID, image hash, vehicle name, controller/resource
-pair, lower handle, or precomputed firmware offset enters the payload. The host
-resolver remains the stricter onboarding gate and records the exact dump
-contract, including lower route-map and completion-path validation.
+memory-layout roles and writes the resolved 33-word boot/config handoff to
+retained RAM. When a role is missing or ambiguous it installs nothing and
+returns to the stock boot entry it recovered; with no unique stock entry it
+stays in its fail loop. No software ID, image hash, vehicle name,
+controller/resource pair, lower handle, or precomputed firmware offset enters
+the payload. The host resolver remains the stricter onboarding gate and records
+the exact dump contract, including lower route-map and completion-path validation.
 
 The compiled simulator ELF is reused for separate clean-process fallback and
 timer-bounded idle executions against the supplied image. For an exact
 registered target, onboarding also generates the target-neutral P1M-E scenarios
-from the resolved contract and executes TAUJ, freshness, request publication,
-native `0x777` receive→foreground, response transmit, and ICU-S
+from the resolved contract and executes the staging stage itself (resolution,
+install, stock return, and stranded fail loop), TAUJ, freshness, request
+publication, native `0x777` receive→foreground, response transmit, and ICU-S
 submit/input/output behavior. An otherwise compatible unregistered image
 reports `not-run-unregistered-analysis-target` until exact MCU/project metadata
 is registered.

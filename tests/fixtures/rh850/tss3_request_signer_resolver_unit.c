@@ -19,6 +19,7 @@ static void check_candidates(void)
     }
 }
 
+/* A pattern's fixed bytes are the only ones that reject any other value. */
 static void check_pattern(
     const uint8_t *pattern, unsigned length, const uint8_t *variable)
 {
@@ -29,6 +30,7 @@ static void check_pattern(
     unsigned index;
     assert(length <= sizeof(candidate));
     while ((size = *run++) != 0u) {
+        assert(size != 0x80u); /* relations get their bytes from the image */
         unsigned offset = *run++;
         assert(offset + size <= length);
         while (size-- != 0u) {
@@ -53,12 +55,15 @@ static void check_pattern(
 
 static void check_patterns(void)
 {
-    const uint8_t rx_variable[44] = {
-        [7] = 1, [13] = 1, [31] = 1, [33] = 1, [43] = 1,
+    /* The class control block follows the call at +0x20; the resolver
+     * decodes the capacity-table displacement at +0x2c. The pattern spans
+     * the first 48 bytes. */
+    const uint8_t producer_variable[48] = {
+        [7] = 1, [13] = 1, [31] = 1, [33] = 1, [43] = 1, [44] = 1, [45] = 1,
     };
     uint8_t foreground_variable[FOREGROUND_SIZE] = {
-        [6] = 1, [7] = 1, [12] = 1, [13] = 1,
-        [16] = 1, [17] = 1, [20] = 1, [21] = 1, [82] = 1, [83] = 1,
+        [6] = 1, [7] = 1, [12] = 1, [13] = 1, [16] = 1, [17] = 1,
+        [20] = 1, [21] = 1, [82] = 1, [83] = 1,
     };
     unsigned index;
     for (index = 0; index < ARRAY_SIZE(foreground_call_offsets); ++index) {
@@ -67,8 +72,14 @@ static void check_patterns(void)
             foreground_variable[foreground_call_offsets[index] + byte] = 1;
         }
     }
-    check_pattern(rx_producer_pattern, sizeof(rx_variable), rx_variable);
+    check_pattern(producer_pattern, sizeof(producer_variable), producer_variable);
     check_pattern(foreground_pattern, sizeof(foreground_variable), foreground_variable);
+}
+
+/* `jarl disp22, lp` occupies four bytes; every other encoding is rejected. */
+static int is_jarl22(const uint8_t *image, uint32_t address)
+{
+    return jarl22_target(image, address) != UINT32_MAX;
 }
 
 int main(void)

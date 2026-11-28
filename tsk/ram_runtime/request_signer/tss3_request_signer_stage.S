@@ -1,4 +1,6 @@
-/* One-shot self-resolving loader for the shared TSS3 request signer. */
+/* One-shot self-resolving loader for the shared TSS3 request signer. An
+ * unknown image or a failed application validity check hands the ECU to the
+ * stock boot handoff; nothing is installed on that path. */
 #ifndef RESOLVER_OUTPUT_BASE
 #error RESOLVER_OUTPUT_BASE is required
 #endif
@@ -39,11 +41,17 @@
     .section .text.entry,"ax"
     .global _exploit
 _exploit:
-    mov r0, r6
+    /* The resolver reports the stock boot handoff through one stack word:
+     * no private RAM cell exists before resolution. */
+    add -8, sp
+    mov 0, r6
     mov RESOLVER_OUTPUT_BASE, r7
+    mov sp, r8
     jarl _resolve_request_signer_image, lp
+    ld.w 0[sp], r22
+    add 8, sp
     cmp r0, r10
-    bne .L_fail
+    bne request_signer_stock_handoff
 
     mov RESOLVER_OUTPUT_BASE, r20
     mov 5, r21
@@ -55,8 +63,10 @@ _exploit:
     cmp r0, r21
     bne .L_boot_calls
     cmp r0, r10
-    bne .L_fail
+    bne request_signer_stock_handoff
 
+    .global request_signer_install
+request_signer_install:
     mov STAGED_RESIDENT_BASE, r6
     mov INSTALL_RESIDENT_BASE, r7
     movea RESIDENT_SIZE, r0, r8
@@ -99,5 +109,14 @@ request_signer_resident_handoff:
     mov INSTALL_RESIDENT_BASE, r12
     jmp [r12]
 
-.L_fail:
-    br .L_fail
+    /* The stock entry runs the boot calls again and takes the stock path for
+     * either validity result. Without one, stay put. */
+    .global request_signer_stock_handoff
+request_signer_stock_handoff:
+    cmp -1, r22
+    be request_signer_fail_loop
+    jmp [r22]
+
+    .global request_signer_fail_loop
+request_signer_fail_loop:
+    br request_signer_fail_loop

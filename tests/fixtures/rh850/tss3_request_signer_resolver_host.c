@@ -5,12 +5,13 @@
 #define CODEFLASH_SIZE 0x100000u
 #define OUTPUT_WORDS 33u
 
-int resolve_request_signer_image(const uint8_t *image, uint32_t *output);
+int resolve_request_signer_image(const uint8_t *image, uint32_t *output, uint32_t *stock_handoff);
 
 int main(int argc, char **argv)
 {
     uint8_t *image;
     uint32_t output[OUTPUT_WORDS] = {0};
+    uint32_t stock_handoff = 0;
     FILE *stream;
     int result;
     unsigned index;
@@ -33,9 +34,9 @@ int main(int argc, char **argv)
     }
     fclose(stream);
 
-    result = resolve_request_signer_image(image, output);
+    result = resolve_request_signer_image(image, output, &stock_handoff);
     free(image);
-    printf("%d", result);
+    printf("%d %08x", result, stock_handoff);
     if (result == 0) {
         for (index = 0; index < OUTPUT_WORDS; ++index) {
             printf(" %08x", output[index]);

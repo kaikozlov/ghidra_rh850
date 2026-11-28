@@ -31,16 +31,21 @@ REQUEST_RECEIVE_FIFO = 5
 REQUEST_INTERRUPT_CHANNEL = 187
 REQUEST_INTBP = 0x00020200
 FOREGROUND_CALL_OFFSETS = (0x1E, 0x26, 0x2A, 0x2E, 0x32, 0x36, 0x3A, 0x3E, 0x42, 0x4C)
-FOREGROUND_SHAPE_SHA256 = "1b1501024e4f09a124573fd1234aa507758543e6740fce18ce1ee603cd99e586"
+LOOP_CALL_NAMES = tuple(f"loop_call_{index}" for index in range(len(FOREGROUND_CALL_OFFSETS)))
+TICK_FLAG_BIT = 4
+# Byte ranges the resolver decodes or checks structurally, outside the shape.
+FOREGROUND_VARIABLE_RANGES = ((0x04, 0x0E), (0x10, 0x12), (0x14, 0x16), (0x52, 0x54))
+FOREGROUND_SHAPE_SHA256 = "d796bce4dd80ee6eb542bffe47c3137d6c2b9dcd686bf9163343408e982af026"
 FRESHNESS_ENCODER_SIGNATURE = bytes.fromhex("06f06b08889f0100f309eb35")
 COMMAND5_SYNC_SIGNATURE = bytes.fromhex("860761000990c600070808e892004407")
 LOWER_CAN_WRITE_SIGNATURE = bytes.fromhex("8607e1f006c8d90007e0250f")
 SLOT4_CONFIG_SIGNATURE = bytes.fromhex(
     "0100000004000000000000000000000000000000000000000000cc000f000000"
 )
-RX_PRODUCER_SHAPE_SIZE = 44
-RX_PRODUCER_VARIABLE_BYTES = (7, 13, 31, 33, 43)
-RX_PRODUCER_SHAPE_SHA256 = "1e754050b1cf4842ac54b2760661f6c44c1050be2765e391b574316ea09dd025"
+RX_PRODUCER_SHAPE_SIZE = 48
+RX_PRODUCER_VARIABLE_BYTES = (7, 13, 31, 33, 43, 44, 45)
+RX_PRODUCER_SHAPE_SHA256 = "07374e023aa30c6249c744e41396da47f86a37ade4cabeb0dbd4f7dafc1ad919"
+RX_CLASS_BLOCK_MOVEA = bytes.fromhex("3dee")  # movea disp16, r29, r29
 RX_PRODUCER_PREFIX = bytes.fromhex("8007e1f18600")
 MPU_TABLE_PREFIX = struct.pack(
     "<8I",
@@ -281,40 +286,38 @@ def resolve_execution_contract(image: bytes) -> dict[str, Any]:
     for offset in FOREGROUND_CALL_OFFSETS:
         _need(is_jarl22(image, foreground + offset), f"foreground call missing at +0x{offset:X}")
         normalized[offset:offset + 4] = b"\0" * 4
-    normalized[0x06:0x08] = b"\0" * 2
-    normalized[0x0C:0x0E] = b"\0" * 2
-    normalized[0x10:0x12] = b"\0" * 2
-    normalized[0x14:0x16] = b"\0" * 2
-    normalized[0x52:0x54] = b"\0" * 2
+    for start, end in FOREGROUND_VARIABLE_RANGES:
+        normalized[start:end] = b"\0" * (end - start)
     _need(
         hashlib.sha256(bytes(normalized)).hexdigest() == FOREGROUND_SHAPE_SHA256,
         "foreground machine shape is unsupported",
     )
 
+    test, clear = _u16(loop, 0x04), _u16(loop, 0x0A)
     _need(
-        _u16(loop, 0x04) == 0xE7C0
-        and _u16(loop, 0x0A) == 0xA7C0
-        and _s16(loop, 0x06) == _s16(loop, 0x0C),
+        (test & 0xFF8F) == 0xE780
+        and (clear & 0xFF8F) == 0xA780
+        and (test & 0x70) == (clear & 0x70) == (TICK_FLAG_BIT << 4)
+        and _u16(loop, 0x06) == _u16(loop, 0x0C),
         "foreground tick test/clear shape is unsupported",
     )
     foreground_flag = _s16(loop, 0x06) & 0xFFFFFFFF
     gp = recover_application_gp(image, calls[0])
     tp = recover_application_tp(image, calls[0])
-    timing_high = _u16(loop, 0x10) << 16
-    timing_disp = _s16(loop, 0x14) & ~1
-    timing_flag = (timing_high + timing_disp) & 0xFFFFFFFF
+    # Stock gates its paired profile begin/end calls on this byte equaling 0x5A.
+    profile_gate = ((_u16(loop, 0x10) << 16) + (_s16(loop, 0x14) & ~1)) & 0xFFFFFFFF
     tick_counter = (gp + _s16(loop, 0x52)) & 0xFFFFFFFF
     foreground_calls = [jarl22_target(image, foreground + offset) for offset in FOREGROUND_CALL_OFFSETS]
     idle_fast = resolve_idle_fast_contract(image)
     idle_fast.update({
-        "foreground_flag": f"{foreground_flag:08X} bit4",
+        "foreground_flag": f"{foreground_flag:08X} bit{TICK_FLAG_BIT}",
         "foreground_flag_address": foreground_flag,
-        "foreground_flag_bit": 4,
+        "foreground_flag_bit": TICK_FLAG_BIT,
     })
 
     return {
         "coordinator": coordinator,
-        "app_context": calls[0],
+        "context_init": calls[0],
         "startup_first": coordinator + 8,
         "startup_after": startup_after,
         "startup_count": len(calls) - 1,
@@ -325,7 +328,7 @@ def resolve_execution_contract(image: bytes) -> dict[str, Any]:
         "foreground_size": len(loop),
         "foreground_shape_sha256": FOREGROUND_SHAPE_SHA256,
         "foreground_flag": foreground_flag,
-        "timing_flag": timing_flag,
+        "profile_gate": profile_gate,
         "tick_counter": tick_counter,
         "foreground_calls": foreground_calls,
         "gp": gp,
@@ -365,7 +368,17 @@ def _resolve_request_path(image: bytes, *, gp: int, tp: int) -> dict[str, Any]:
     # join below validates the capacity against the LocalRAM producer gap.
     ring_words = _u16(image, capacity_table)
 
-    ring_producer = (gp + (_s16(image, producer_function + 54) & ~1)) & 0xFFFFFFFF
+    # The producer forms r29 = gp + 6 * class, calls, then materializes the
+    # class control block with one `movea disp16, r29, r29`; class 0 owns the
+    # request ring.
+    block_sites = [
+        offset
+        for offset in range(producer_function + 0x34, producer_function + 0x4D, 2)
+        if image[offset:offset + 2] == RX_CLASS_BLOCK_MOVEA
+    ]
+    _need(len(block_sites) == 1,
+          f"expected one RX class control block address, found {len(block_sites)}")
+    ring_producer = (gp + _s16(image, block_sites[0] + 2)) & 0xFFFFFFFF
     ring_bytes = ring_words * 4
     ring_candidates: list[tuple[int, int]] = []
     for offset in range(max(0, capacity_table - 0x100), capacity_table, 2):
@@ -412,14 +425,25 @@ def _direct_calls(image: bytes, start: int, size: int) -> list[tuple[int, int]]:
     ]
 
 
+def _direct_call_sites(image: bytes, targets: dict[str, int]) -> dict[str, list[int]]:
+    sites: dict[int, list[int]] = {target: [] for target in targets.values()}
+    for offset in range(0, len(image) - 4, 2):
+        if is_jarl22(image, offset):
+            target = jarl22_target(image, offset)
+            if target in sites:
+                sites[target].append(offset)
+    return {name: sites[address] for name, address in targets.items()}
+
+
 def _request_state_gates(
     image: bytes, *, producer_function: int, gp: int,
+    producer_sites: list[int] | None = None,
 ) -> dict[str, dict[str, int]]:
-    call_sites = [
-        offset
-        for offset in range(0, len(image) - 4, 2)
-        if is_jarl22(image, offset) and jarl22_target(image, offset) == producer_function
-    ]
+    call_sites = (
+        producer_sites
+        if producer_sites is not None
+        else _direct_call_sites(image, {"producer_function": producer_function})["producer_function"]
+    )
     candidates: list[dict[str, dict[str, int]]] = []
     for site in call_sites:
         if site < 48:
@@ -477,6 +501,7 @@ def _request_state_gates(
 
 def _resolve_receive_path(
     image: bytes, *, execution: dict[str, Any], request: dict[str, Any],
+    producer_sites: list[int] | None = None,
 ) -> dict[str, Any]:
     service_caller = execution["foreground_calls"][5]
     caller_calls = _direct_calls(image, service_caller, 0x20)
@@ -524,6 +549,7 @@ def _resolve_receive_path(
         "state_gates": _request_state_gates(
             image,
             producer_function=request["producer_function"],
+            producer_sites=producer_sites,
             gp=execution["gp"],
         ),
     }
@@ -795,6 +821,39 @@ def _resolve_mpu_table(image: bytes) -> dict[str, Any]:
     }
 
 
+def _resolve_callers(
+    image: bytes, *, execution: dict[str, Any], request: dict[str, Any],
+    signer_abi: dict[str, Any],
+) -> dict[str, list[int]]:
+    """Direct JARL sites of every stock function the resident or helper enters.
+
+    Stock reaches the context initializer and the foreground loop from one
+    site each. The other entries record how stock reaches a function through
+    a direct call; an empty list means an indirect table. The resident and
+    helper add their entries through the runtime config.
+    """
+    targets = {
+        "context_init": execution["context_init"],
+        "startup_final": execution["startup_final"],
+        "foreground": execution["foreground"],
+        **dict(zip(LOOP_CALL_NAMES, execution["foreground_calls"], strict=True)),
+        "producer_function": request["producer_function"],
+        "freshness_encode": signer_abi["freshness_encode"],
+        "command5_sync": signer_abi["command5_sync"],
+        "lower_can_write": signer_abi["lower_can_write"],
+    }
+    callers = _direct_call_sites(image, targets)
+    _need(
+        callers["context_init"] == [execution["coordinator"] + 4],
+        "application context initializer is not the coordinator's only caller",
+    )
+    _need(
+        callers["foreground"] == [execution["startup_after"] + 10],
+        "foreground loop has unexpected direct callers",
+    )
+    return callers
+
+
 def _canonical_private_memory() -> dict[str, Any]:
     """Return the one payload-owned state/scratch ABI."""
     return {
@@ -814,24 +873,13 @@ def _assemble_contract(image: bytes, values: dict[str, Any]) -> dict[str, Any]:
     mpu = values["mpu"]
     receive = values["receive"]
     boot_calls = [int(value, 0) for value in boot["boot_transition_call_targets"]]
-    call_names = (
-        "fg_timing_begin",
-        "fg_pre_0",
-        "fg_pre_1",
-        "fg_pre_2",
-        "fg_pre_3",
-        "fg_aggregate",
-        "fg_post_0",
-        "fg_post_1",
-        "fg_post_2",
-        "fg_timing_end",
-    )
+    call_names = LOOP_CALL_NAMES
     runtime_config = {
-        "app_context": execution["app_context"],
+        "context_init": execution["context_init"],
         "startup_first": execution["startup_first"],
         "startup_after": execution["startup_after"],
         "startup_final": execution["startup_final"],
-        "timing_flag": execution["timing_flag"],
+        "profile_gate": execution["profile_gate"],
         "tick_counter": execution["tick_counter"],
         **dict(zip(call_names, execution["foreground_calls"], strict=True)),
         "state_base": memory["state_base"],
@@ -851,13 +899,14 @@ def _assemble_contract(image: bytes, values: dict[str, Any]) -> dict[str, Any]:
         ),
     }
     return {
-        "schema": "tss3-request-signer-contract-v2",
+        "schema": "tss3-request-signer-contract-v3",
         "codeflash_size": len(image),
         "codeflash_sha256": hashlib.sha256(image).hexdigest(),
         "identity": identity,
         "boot_calls": boot_calls,
         "boot": boot,
         "execution": execution,
+        "callers": values["callers"],
         "request": request,
         "receive": receive,
         "signer_abi": signer,
@@ -935,17 +984,31 @@ def probe_request_signer_contract(image: bytes) -> dict[str, Any]:
         dependencies=("execution", "mpu"),
     )
     resolve(
+        "callers",
+        lambda: _resolve_callers(
+            image,
+            execution=values["execution"],
+            request=values["request"],
+            signer_abi=values["signer_abi"],
+        ),
+        dependencies=("execution", "request", "signer_abi"),
+    )
+    resolve(
         "receive",
         lambda: _resolve_receive_path(
             image,
             execution=values["execution"],
             request=values["request"],
+            producer_sites=(
+                values["callers"]["producer_function"]
+                if "callers" in values else None
+            ),
         ),
         dependencies=("execution", "request"),
     )
     required = (
         "geometry", "identity", "execution", "boot", "request",
-        "receive", "signer_abi", "memory", "mpu",
+        "callers", "receive", "signer_abi", "memory", "mpu",
     )
     compatible = all(components[name]["status"] == "resolved" for name in required)
     return {

@@ -16,7 +16,7 @@
     .global _resident_entry
 _resident_entry:
     mov ORACLE_CONFIG_BASE, r24
-    ld.w CFG_APP_CONTEXT[r24], r12
+    ld.w CFG_CONTEXT_INIT[r24], r12
     jarl [r12], lp
     /* The context initializer changed the register environment; the C body
        re-materializes the config pointer itself, so enter it directly. */

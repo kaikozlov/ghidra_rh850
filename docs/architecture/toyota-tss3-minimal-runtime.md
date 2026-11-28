@@ -56,10 +56,11 @@ cross-target runtime compatibility.
 
 ## Cross-variant resident control ingress
 
-Exact Camry F33, Corolla H, Corolla F, and Crown F30 expose the same physical
-request contract: four classic standard-`0x777` records accepted by the stock
-functional CAN rule. The helper reads those records through a private cursor
-over the software RX ring; it does not depend on or modify the stock consumer.
+Exact Camry F33, Corolla H, Corolla F, Crown F30, and the Sienna `8965B4512000`
+dump expose the same physical request contract: four classic standard-`0x777`
+records accepted by the stock functional CAN rule. The helper reads those
+records through a private cursor over the software RX ring; it does not depend
+on or modify the stock consumer.
 Header nibbles `8..B` are intentionally invalid ISO-TP PCI types, so no CanTp
 reassembly, PduR copying, DCM buffer, service lookup, or diagnostic response
 state is part of the recurring request path.
@@ -116,7 +117,12 @@ The host builder resolves and validates them from the supplied CodeFlash. The
 target-independent staging resolver independently scans the active 1-MiB
 CodeFlash, requires unique machine roles, and writes the 33-word boot/config
 handoff to retained RAM before any boot call. It carries no software ID, image
-hash, vehicle name, or precomputed firmware offset.
+hash, vehicle name, or precomputed firmware offset. The scan is about 27
+million instructions per image in the machine model.
+
+A missing or ambiguous role installs nothing: the stage jumps to the stock
+boot entry it recovered, which runs the five boot calls again. Without a
+unique stock entry it stays in its fail loop.
 
 Private state and scratch are payload-owned memory, not firmware-resolved
 addresses. Every target reclaims the dead `FEBFF9F0..FEBFFA13` resident prefix
@@ -124,10 +130,10 @@ as state and uses `FEF07F98..FEF07FFF` for scratch.
 
 The exact CodeFlash hash binds host metadata and the onboarding report, not
 payload bytes. The audited authenticated payload is byte-identical for Camry,
-Crown, and both Corolla targets. Panda logical-bus routing remains external
-registry metadata because it is not encoded by these CodeFlash structures.
-Bus routing belongs to the maintained topology above and
-`data/analysis_targets.json`.
+Crown, both Corolla targets, and the Sienna dump. Panda logical-bus routing
+remains external registry metadata because it is not encoded by these
+CodeFlash structures. Bus routing belongs to the maintained topology above
+and `data/analysis_targets.json`.
 
 | exact target | RX ring / producer | resident state | response lower handle | signer scratch | command-5 globals |
 |---|---|---|---:|---|---|
@@ -135,18 +141,19 @@ Bus routing belongs to the maintained topology above and
 | Crown `8965F3012000` | `FEBE3E98` / `FEBE475A` | `FEBFF9F0` | 50 | `FEF07F98` | `FEBF13A0` |
 | Corolla `8965H1202000` | `FEBE3F4C` / `FEBE480C` | `FEBFF9F0` | 50 | `FEF07F98` | `FEBF1264` |
 | Corolla `8965F1208000` | `FEBE3F4C` / `FEBE480C` | `FEBFF9F0` | 50 | `FEF07F98` | `FEBF1264` |
+| Sienna `8965B4512000` | `FEBE4020` / `FEBE48E0` | `FEBFF9F0` | 57 | `FEF07F98` | `FEBF13A0` |
 
 The staging resolver derives the response handle from the duplicated primary
 `0x7A9` diagnostic entries, class-route base, and unique generated transmit
 resource row. It carries no controller, hardware-resource, or lower-handle
 literal. The host onboarding resolver additionally validates the selected
 handle against the complete resource table, lower route map, and transmit
-completion path. In all four registered images, class 2 maps primary `0x7A9`
-from local HTH0 to global HTH2: resource 6, lower handle 53 on Camry and lower
-handle 50 on Crown and Corolla. Machine verification executes the exact lower
+completion path. In all five images, class 2 maps primary `0x7A9` from local
+HTH0 to global HTH2: resource 6, lower handle 53 on Camry, 57 on Sienna, and
+50 on Crown and Corolla. Machine verification executes the exact lower
 wrapper and complete compiled C helper against that resolved route.
 
-All four default to the same four-message classic standard-`0x777` request
+All five default to the same four-message classic standard-`0x777` request
 codec, standard-`0x7A9` response, and 36-byte command-5 authentication domain.
 Headers `8s`, `9S`, `As`, and `BS` encode ordered fragments 0..3 while
 repeating the low/high nibbles of the complete 8-bit transaction sequence. Each
@@ -158,24 +165,24 @@ application bytes verbatim.
 The October-12 audit binds runtime assumptions to each exact image and
 separates machine-model results from hardware/key observations.
 
-| surface | Camry | Crown | Corolla H/F | audit result |
-|---|---|---|---|---|
-| application context | `715B4` | `709E4` | `6A8C4` | exact per-image context loader |
-| software RX ring / producer | `FEBE4038 / FEBE48F8` | `FEBE3E98 / FEBE475A` | `FEBE3F4C / FEBE480C` | exact producer/ring tables; machine receive scenario passes |
-| `0x777` acceptance | rule label 53 | label 50 | label 50 | exact rule routes all three to diagnostic CFIFO5; exact IRQ187/ring path passes |
-| authenticated trip/reset | `FEBE55C0/55C4` | `FEBE50EC/50F0` | `FEBE54AC/54B0` | target freshness code; Crown old signer and Corolla `0x00F` evidence independently corroborate |
-| freshness encoder | `90566` | `8E006` | `89876` | target-native body/signature plus exact execution scenario |
-| command-5 wrapper/globals | `89BC2 / FEBF13A0` | `87662 / FEBF13A0` | `82ED2 / FEBF1264` | target-native wrapper/global addresses; exact submit/input/output scenarios pass |
-| lower CAN writer | `85112` | `812A2` | `7E422` | target-native lower wrapper; complete helper emits both timeout and modeled-completion responses |
-| primary `0x7A9` lower route | handle 53 / resource 6 | **handle 50 / resource 6** | handle 50 / resource 6 | exact CanIf diagnostic HTH + class-route + lower route map |
-| software confirmation | `85240 -> 8043C -> 8152E` | `813D0 -> 7DAA8 -> 7EB4A` | `7E550 -> 7974C -> 7A83E` | exact lower completion maps controller/resource back to pending `00F0`; dispatcher sends the `F0` class to a one-instruction `jmp [lp]` no-op |
+| surface | Camry | Crown | Corolla H/F | Sienna | audit result |
+|---|---|---|---|---|---|
+| application context | `715B4` | `709E4` | `6A8C4` | `70524` | exact per-image context loader |
+| software RX ring / producer | `FEBE4038 / FEBE48F8` | `FEBE3E98 / FEBE475A` | `FEBE3F4C / FEBE480C` | `FEBE4020 / FEBE48E0` | exact producer/ring tables; machine receive scenario passes |
+| `0x777` acceptance | rule label 53 | label 50 | label 50 | label 57 | exact rule routes each image to diagnostic CFIFO5; exact IRQ187/ring path passes |
+| authenticated trip/reset | `FEBE55C0/55C4` | `FEBE50EC/50F0` | `FEBE54AC/54B0` | `FEBE5568/556C` | target freshness code; Crown old signer and Corolla `0x00F` evidence independently corroborate |
+| freshness encoder | `90566` | `8E006` | `89876` | `8EA4C` | target-native body/signature plus exact execution scenario |
+| command-5 wrapper/globals | `89BC2 / FEBF13A0` | `87662 / FEBF13A0` | `82ED2 / FEBF1264` | `88AD2 / FEBF13A0` | target-native wrapper/global addresses; exact submit/input/output scenarios pass |
+| lower CAN writer | `85112` | `812A2` | `7E422` | `84022` | target-native lower wrapper; complete helper emits both timeout and modeled-completion responses |
+| primary `0x7A9` lower route | handle 53 / resource 6 | **handle 50 / resource 6** | handle 50 / resource 6 | handle 57 / resource 6 | exact CanIf diagnostic HTH + class-route + lower route map |
+| software confirmation | `85240 -> 8043C -> 8152E` | `813D0 -> 7DAA8 -> 7EB4A` | `7E550 -> 7974C -> 7A83E` | `84150 -> 7F350 -> 80442` | exact lower completion maps controller/resource back to pending `00F0`; dispatcher sends the `F0` class to a one-instruction `jmp [lp]` no-op |
 
 The lower completion entries above are the transmit-interrupt path. The similarly
 shaped cancellation wrappers are at `lower_can_write + 0xDC`. Exact
 completion-table recovery binds the selected resource back to the pending
-software-handle cell (`FEBE5036`, `FEBE4AE6`, or `FEBE4F22` respectively), and
-the machine scenario consumes `00F0` from that cell through the target's
-dispatcher.
+software-handle cell (`FEBE5036`, `FEBE4AE6`, `FEBE4F22`, or `FEBE502A`
+respectively), and the machine scenario consumes `00F0` from that cell
+through the target's dispatcher.
 
 Corolla F `8965F1208000` and H `8965H1202000` have different exact
 CodeFlash identities and F181 responses but the same recovered signer-facing
@@ -212,12 +219,12 @@ response packing, lower route, and modeled RSCFD transmit compose. It does not
 model provisioned-key cryptography, interrupt timing, or silicon.
 
 The common memory placement was also checked rather than inferred from Camry.
-All four startup schedules call the same 36-byte copy loop: CodeFlash
+All five startup schedules call the same 36-byte copy loop: CodeFlash
 `00010000..00017DEF` is copied to LocalRAM `FEBF7C00..FEBFF9EF`, ending exactly
 one byte before the resident at `FEBFF9F0`. The resolver now requires that
 exact call and boundary. A generated P1M-E scenario executes the real loop,
 checks its first and final copied words, and proves that a nonzero sentinel at
-the resident boundary is unchanged on Camry, Crown, Corolla F, and Corolla H.
+the resident boundary is unchanged on all five images.
 The GNU lifecycle run likewise leaves that call unstubbed and byte-compares the
 post-startup resident, runtime config, and GlobalRAM helper with the built
 artifacts.

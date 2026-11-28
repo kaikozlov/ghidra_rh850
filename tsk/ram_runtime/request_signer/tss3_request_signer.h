@@ -8,7 +8,7 @@
 typedef struct {
     uint32_t magic;
     uint8_t version;
-    uint8_t active;
+    uint8_t initialized;
     uint8_t sequence;
     uint8_t next_fragment;
     uint32_t request_count;
@@ -76,6 +76,25 @@ typedef struct {
     uint8_t tail[14];
 } SignerCommandGlobals;
 
+/* Stock foreground tick: the OS flag byte is firmware-resolved, its bit is
+ * this one. Stock gates the paired profile begin/end calls on one byte
+ * equaling 0x5A and replays the ten calls below in order every tick. */
+#define TICK_FLAG_BIT 4
+#define PROFILE_GATE_VALUE 0x5Au
+enum loop_call_site {
+    LOOP_PROFILE_BEGIN,   /* only while the profile gate byte is 0x5A */
+    LOOP_DISPATCH_RECORD,
+    LOOP_CONTEXT_ENTER,   /* stock switches stack and MPU profile around the driver cycle */
+    LOOP_DRIVER_CYCLE,
+    LOOP_CONTEXT_EXIT,
+    LOOP_SUBSYSTEM_CYCLE,
+    LOOP_CONTEXT_ENTER_2,
+    LOOP_NVM_CYCLE,
+    LOOP_CONTEXT_EXIT_2,
+    LOOP_PROFILE_END,     /* only when the tick began with the gate byte 0x5A */
+    LOOP_CALL_COUNT,
+};
+
 /* Serialized in CONFIG_FIELDS order by build_tss3_request_signer.py. The
  * builder generates offset assertions against that owner before compilation. */
 typedef struct {
@@ -84,22 +103,13 @@ typedef struct {
 } SignerRuntimeGeometry;
 
 typedef struct {
-    uintptr_t app_context;
+    uintptr_t context_init;
     uintptr_t startup_first;
     uintptr_t startup_after;
     void (*startup_final)(uint32_t);
-    volatile uint8_t *timing_flag;
+    const volatile uint8_t *profile_gate;
     volatile uint8_t *tick_counter;
-    void (*fg_timing_begin)(void);
-    void (*fg_pre_0)(void);
-    void (*fg_pre_1)(void);
-    void (*fg_pre_2)(void);
-    void (*fg_pre_3)(void);
-    void (*fg_aggregate)(void);
-    void (*fg_post_0)(void);
-    void (*fg_post_1)(void);
-    void (*fg_post_2)(void);
-    void (*fg_timing_end)(void);
+    void (*loop_call[LOOP_CALL_COUNT])(void);
     volatile SignerState *state_base;
     SignerScratch *scratch_base;
     const volatile uint32_t *ring_base;
@@ -123,6 +133,9 @@ _Static_assert(offsetof(SignerState, auth_reset) == 24, "freshness state ABI");
 _Static_assert(sizeof(SignerFreshness) == 12, "freshness encoder ABI");
 _Static_assert(sizeof(SignerResponse) == 8, "response wire ABI");
 _Static_assert(offsetof(SignerResponse, trailer) == 4, "response trailer ABI");
+/* Pointer-bearing layouts are the 32-bit target's; the host resolver harness
+ * compiles this header on a 64-bit host without them. */
+#if UINTPTR_MAX == 0xffffffffu
 _Static_assert(sizeof(SignerPdu) == 12, "lower CAN PDU ABI");
 _Static_assert(sizeof(SignerScratch) == 0x68, "signer scratch ABI");
 _Static_assert(offsetof(SignerScratch, application) == 18, "application ABI");
@@ -131,6 +144,7 @@ _Static_assert(offsetof(SignerScratch, pdu) == 88, "response PDU ABI");
 _Static_assert(offsetof(SignerScratch, freshness_length) == 100, "encoder length ABI");
 _Static_assert(offsetof(SignerCommandGlobals, completion) == 0x1c, "command status ABI");
 _Static_assert(sizeof(SignerCommandGlobals) == 0x2c, "command globals ABI");
+#endif
 
 #ifdef ORACLE_CONFIG_BASE
 #define SIGNER_CONFIG ((const SignerConfig *)(uintptr_t)ORACLE_CONFIG_BASE)

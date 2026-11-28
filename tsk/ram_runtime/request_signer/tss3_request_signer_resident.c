@@ -20,9 +20,6 @@
 #define STATE_MAGIC 0x4C433841u /* little-endian "A8CL" */
 #define STATE_VERSION 3u
 
-/* Stock foreground tick flag bit; its OS address is firmware-resolved. */
-#define TICK_FLAG_BIT 4
-
 /* Shared TAUJ0 channel-3 interval counter: pending private-ring records are
  * serviced only while more than 3 ms of the stock interval remains. */
 #define TAUJ0CNT3_ADDRESS 0xFFE5001Cu
@@ -48,14 +45,14 @@ void resident_startup(void)
     /* Execute the exact contiguous startup JARL span. Sites may be 2 mod 4,
      * so decode the two halfwords directly rather than using a word load.
      * The low halfword holds the displacement's signed upper six bits; the
-     * high halfword holds its unsigned lower 16 bits. */
+     * high halfword holds its unsigned lower 16 bits. Stock passes no
+     * argument to these callees: r6 is whatever the previous one left. */
     for (uintptr_t site = config->startup_first; site != config->startup_after; site += 4) {
         uint32_t low = *(const volatile uint16_t *)site;
         uint32_t high = *(const volatile uint16_t *)(site + 2);
-        /* GCC signed right shift sign-extends displacement bit 21. Keep
-         * the original startup call's r6 argument: the high halfword. */
+        /* GCC signed right shift sign-extends displacement bit 21. */
         int32_t disp = ((int32_t)((low & 0x3fu) << 26) >> 10) + (int32_t)high;
-        ((void (*)(uint32_t))(site + (uint32_t)disp))(high);
+        ((void (*)(void))(site + (uint32_t)disp))();
     }
     config->startup_final(0);
 
@@ -71,7 +68,7 @@ void resident_startup(void)
     }
     state->magic = STATE_MAGIC;
     state->version = STATE_VERSION;
-    state->active = 1;
+    state->initialized = 1;
     state->cursor = *config->ring_producer;
 
     __asm__ volatile("ei" ::: "memory");
@@ -115,22 +112,24 @@ tick_wait:
         }
 
         /* Atomic tick acknowledge at the firmware-resolved OS byte. */
-        __asm__ volatile("clr1 4, 0[%0]" :: "r"(tick_flag) : "cc", "memory");
+        __asm__ volatile("clr1 %1, 0[%0]" :: "r"(tick_flag), "n"(TICK_FLAG_BIT) : "cc", "memory");
 
-        const int paired_timing = *config->timing_flag == 0x5A;
-        if (paired_timing) {
-            config->fg_timing_begin();
+        /* Stock latches the gate byte once per tick: the profile begin/end
+         * pair and the eight unconditional calls below are the whole tick. */
+        const int paired = *config->profile_gate == PROFILE_GATE_VALUE;
+        if (paired) {
+            config->loop_call[LOOP_PROFILE_BEGIN]();
         }
-        config->fg_pre_0();
-        config->fg_pre_1();
-        config->fg_pre_2();
-        config->fg_pre_3();
-        config->fg_aggregate();
-        config->fg_post_0();
-        config->fg_post_1();
-        config->fg_post_2();
-        if (paired_timing) {
-            config->fg_timing_end();
+        config->loop_call[LOOP_DISPATCH_RECORD]();
+        config->loop_call[LOOP_CONTEXT_ENTER]();
+        config->loop_call[LOOP_DRIVER_CYCLE]();
+        config->loop_call[LOOP_CONTEXT_EXIT]();
+        config->loop_call[LOOP_SUBSYSTEM_CYCLE]();
+        config->loop_call[LOOP_CONTEXT_ENTER_2]();
+        config->loop_call[LOOP_NVM_CYCLE]();
+        config->loop_call[LOOP_CONTEXT_EXIT_2]();
+        if (paired) {
+            config->loop_call[LOOP_PROFILE_END]();
         }
         *config->tick_counter += 1;
 

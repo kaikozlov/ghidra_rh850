@@ -72,29 +72,28 @@ def default_output_dir(target: str) -> Path:
 
 STAGING_BASE = 0xFEBF0000
 STAGING_LIMIT = 0xFD0
-RESIDENT_STAGING_OFFSET = 0xB6C
 RESOLVER_OUTPUT_BASE = 0xFEBFFB78
 
 # The resolver writes five boot-transition targets followed immediately by the
 # resident's 28-word configuration. The retained resident and helper consume
 # only this fixed ABI; no software ID or target profile enters the payload.
 CONFIG_FIELDS = (
-    "app_context",
+    "context_init",
     "startup_first",
     "startup_after",
     "startup_final",
-    "timing_flag",
+    "profile_gate",
     "tick_counter",
-    "fg_timing_begin",
-    "fg_pre_0",
-    "fg_pre_1",
-    "fg_pre_2",
-    "fg_pre_3",
-    "fg_aggregate",
-    "fg_post_0",
-    "fg_post_1",
-    "fg_post_2",
-    "fg_timing_end",
+    "loop_call_0",
+    "loop_call_1",
+    "loop_call_2",
+    "loop_call_3",
+    "loop_call_4",
+    "loop_call_5",
+    "loop_call_6",
+    "loop_call_7",
+    "loop_call_8",
+    "loop_call_9",
     "state_base",
     "scratch_base",
     "ring_base",
@@ -112,7 +111,10 @@ CONFIG_OFFSETS = {name: index * 4 for index, name in enumerate(CONFIG_FIELDS)}
 CONFIG_SIZE = len(CONFIG_FIELDS) * 4
 CONFIG_BASE = 0xFEBFFBFC - CONFIG_SIZE
 RESIDENT_CODE_LIMIT = CONFIG_BASE - RESIDENT_BASE
-RESOLVER_STACK_BUDGET = 256
+# rh850_build sums every own frame in the unit. The resolver's helpers only
+# nest one level under resolve_request_signer_image, so that sum overcounts
+# the live depth by the sibling helpers.
+RESOLVER_STACK_BUDGET = 288
 if RESOLVER_OUTPUT_BASE + 5 * 4 != CONFIG_BASE:
     raise AssertionError("resolver output/config ABI drift")
 
@@ -135,6 +137,13 @@ def validate_cmp_immediates(source: str, *, label: str) -> None:
         )
 
 
+def config_member_offset(name: str) -> str:
+    """C byte-offset expression of one config field inside SignerConfig."""
+    if name.startswith("loop_call_"):
+        return f"offsetof(SignerConfig, loop_call) + 4 * {name.removeprefix('loop_call_')}"
+    return f"offsetof(SignerConfig, {name})"
+
+
 def config_macros() -> dict[str, int]:
     return {
         "ORACLE_CONFIG_BASE": CONFIG_BASE,
@@ -146,7 +155,7 @@ def config_macros() -> dict[str, int]:
 def config_header_source() -> str:
     defines = "\n".join(f"#define {name} 0x{value:X}" for name, value in config_macros().items())
     offsets = "\n".join(
-        f'_Static_assert(offsetof(SignerConfig, {name}) == {offset}, "config {name} ABI");'
+        f'_Static_assert({config_member_offset(name)} == {offset}, "config {name} ABI");'
         for name, offset in CONFIG_OFFSETS.items()
     )
     return (
@@ -195,6 +204,9 @@ def build_request_signer(
 
     validate_cmp_immediates(
         RESIDENT_ENTRY_SOURCE.read_text(encoding="utf-8"), label=str(RESIDENT_ENTRY_SOURCE),
+    )
+    validate_cmp_immediates(
+        STAGE_ENTRY_SOURCE.read_text(encoding="utf-8"), label=str(STAGE_ENTRY_SOURCE),
     )
 
     with tempfile.TemporaryDirectory(prefix="tss3-request-signer-") as td:
@@ -261,15 +273,12 @@ def build_request_signer(
              f"resident plus speculative-fetch guard overlaps runtime config: "
              f"{len(resident_blob)} > {RESIDENT_CODE_LIMIT}")
 
-        resident_offset = RESIDENT_STAGING_OFFSET
         helper_offset = STAGING_LIMIT - len(helper_blob)
         resident_embedded = resident_blob[:-SPECULATIVE_FETCH_GUARD_SIZE]
         helper_embedded = helper_blob[:-SPECULATIVE_FETCH_GUARD_SIZE]
-        need(
-            resident_offset + len(resident_embedded) <= helper_offset,
-            "resident overlaps the staged helper: "
-            f"0x{resident_offset + len(resident_embedded):X} > 0x{helper_offset:X}",
-        )
+        # Stage code fills the window up to the resident copy, which ends
+        # word-aligned at the helper copy.
+        resident_offset = (helper_offset - len(resident_embedded)) & ~0x3
         need(helper_offset + len(helper_blob) == STAGING_LIMIT,
              "helper source guard no longer ends at the authenticated callback boundary")
         stage = compile_c_batch(work, (
@@ -309,6 +318,15 @@ def build_request_signer(
             str(stage["nm"]), "request_signer_resident_handoff",
         )
         need(resident_handoff is not None, "staging resident-handoff symbol missing")
+        stage_entries = {
+            symbol: nm_symbol(str(stage["nm"]), symbol)
+            for symbol in (
+                "request_signer_install", "request_signer_stock_handoff",
+                "request_signer_fail_loop",
+            )
+        }
+        need(all(address is not None for address in stage_entries.values()),
+             "staging install/stock-handoff symbols missing")
         stage_blob = stage_code.ljust(resident_offset, b"\0") + resident_embedded
         stage_blob = stage_blob.ljust(helper_offset, b"\0") + helper_embedded
         stage_blob = stage_blob.ljust(STAGING_LIMIT, b"\0")
@@ -407,6 +425,7 @@ def build_request_signer(
                 "output_base": f"0x{RESOLVER_OUTPUT_BASE:08X}",
                 "config_base": f"0x{CONFIG_BASE:08X}",
                 "code_size": len(stage_code),
+                "code_limit": resident_offset,
                 "stack_frames": stage["stack_usage"],
             },
             "staging": {
@@ -414,6 +433,9 @@ def build_request_signer(
                 "resident_offset": resident_offset,
                 "helper_offset": helper_offset,
                 "resident_handoff": f"0x{resident_handoff:08X}",
+                "install": f"0x{stage_entries['request_signer_install']:08X}",
+                "stock_handoff": f"0x{stage_entries['request_signer_stock_handoff']:08X}",
+                "fail_loop": f"0x{stage_entries['request_signer_fail_loop']:08X}",
             },
             "authenticated_payload": {
                 "path": f"{file_stem}_payload.bin",

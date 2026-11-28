@@ -2,6 +2,7 @@
 """Verify the dump-resolved universal TSS3 RAM-resident request signer."""
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import struct
@@ -16,8 +17,10 @@ from typing import Any
 from unittest import mock
 
 import tools.targets.tss3.builders.build_tss3_request_signer as build
+import tools.targets.tss3.onboard_ram_signer as onboard_signer
 import tsk.ram_runtime.tss3_request_signer as host
 from tools import REPO_ROOT
+from tools.targets.tss3.request_signer_machine import verify_request_signer_target
 from tsk.common.payload_package import inspect_payload
 from tsk.common.rh850_build import CJob
 from tsk.ram_runtime.target_profiles import registered_specs, spec_from_codeflash
@@ -219,11 +222,12 @@ subprocess.run([
 ], cwd=ROOT, check=True, text=True, timeout=30)
 
 
-def run_resolver(image_path: Path) -> tuple[int, list[int]]:
+def run_resolver(image_path: Path) -> tuple[int, int, list[int]]:
+    """Status, stock boot handoff, then the 33 output words."""
     fields = subprocess.check_output(
         [str(resolver_runner), str(image_path)], text=True, timeout=30,
     ).split()
-    return int(fields[0]), [int(value, 16) for value in fields[1:]]
+    return int(fields[0]), int(fields[1], 16), [int(value, 16) for value in fields[2:]]
 
 CANONICAL_MEMORY = {
     "layout": "resident-prefix-global-tail",
@@ -234,7 +238,7 @@ CANONICAL_MEMORY = {
 
 
 for target, spec in RESOLUTION_SPECS.items():
-    resolver_status, resolver_words = run_resolver(spec["image"])
+    resolver_status, resolver_handoff, resolver_words = run_resolver(spec["image"])
     contract = spec["contract"]
     expected_words = [
         *contract["boot_calls"],
@@ -242,16 +246,17 @@ for target, spec in RESOLUTION_SPECS.items():
     ]
     check(
         f"{target} on-device resolver reproduces the independent host contract",
-        resolver_status == 0 and resolver_words == expected_words,
+        resolver_status == 0 and resolver_words == expected_words
+        and resolver_handoff == int(contract["boot"]["boot_application_handoff"], 16),
     )
     check(
         f"{target} uses the canonical payload-owned state and scratch layout",
-        contract["schema"] == "tss3-request-signer-contract-v2"
+        contract["schema"] == "tss3-request-signer-contract-v3"
         and contract["memory"] == CANONICAL_MEMORY
         and contract["runtime_config"]["state_base"] == CANONICAL_MEMORY["state_base"]
         and contract["runtime_config"]["scratch_base"] == CANONICAL_MEMORY["scratch_base"],
     )
-synthetic_status, synthetic_words = run_resolver(synthetic_path)
+synthetic_status, _, synthetic_words = run_resolver(synthetic_path)
 camry_contract = SPECS[CAMRY_TARGET]["contract"]
 check(
     "on-device resolution is independent of the unknown software identity",
@@ -268,7 +273,7 @@ route_shifted[class_route + 2] += 1
 route_shifted_path = BUILD_ROOT / "resolver-shifted-class-route.bin"
 route_shifted_path.write_bytes(route_shifted)
 route_shifted_contract = resolve_request_signer_contract(bytes(route_shifted))
-route_shifted_status, route_shifted_words = run_resolver(route_shifted_path)
+route_shifted_status, _, route_shifted_words = run_resolver(route_shifted_path)
 check(
     "on-device response resolution follows the diagnostic class and resource tables",
     route_shifted_contract["signer_abi"]["response_handle"]
@@ -285,7 +290,7 @@ ring_resized[capacity_table:capacity_table + 2] = (0x224).to_bytes(2, "little")
 ring_resized_path = BUILD_ROOT / "resolver-ring-resized.bin"
 ring_resized_path.write_bytes(ring_resized)
 ring_resized_contract = resolve_request_signer_contract(bytes(ring_resized))
-ring_resized_status, ring_resized_words = run_resolver(ring_resized_path)
+ring_resized_status, _, ring_resized_words = run_resolver(ring_resized_path)
 check(
     "ring geometry follows the firmware capacity table instead of a compiled literal",
     ring_resized_contract["request"]["ring_words"] == 0x224
@@ -317,7 +322,7 @@ struct.pack_into("<h", foreground_shifted, foreground + 12, shifted_displacement
 foreground_shifted_path = BUILD_ROOT / "resolver-foreground-flag-shifted.bin"
 foreground_shifted_path.write_bytes(foreground_shifted)
 foreground_shifted_contract = resolve_request_signer_contract(bytes(foreground_shifted))
-foreground_shifted_status, foreground_shifted_words = run_resolver(foreground_shifted_path)
+foreground_shifted_status, _, foreground_shifted_words = run_resolver(foreground_shifted_path)
 expected_foreground_flag = shifted_displacement & 0xFFFFFFFF
 check(
     "foreground flag address follows the stock test/clear displacement",
@@ -378,11 +383,25 @@ class_route_ambiguous[duplicate_address:duplicate_address + 6] = (
 class_route_ambiguous_path = BUILD_ROOT / "resolver-class-route-ambiguous.bin"
 class_route_ambiguous_path.write_bytes(class_route_ambiguous)
 
+boot_duplicated = bytearray(SPECS[CAMRY_TARGET]["image"].read_bytes())
+boot_handoff = int(SPECS[CAMRY_TARGET]["contract"]["boot"]["boot_application_handoff"], 16)
+duplicate_boot = next(
+    address
+    for address in range(0x2000, len(boot_duplicated) - 0x2000, 2)
+    if boot_duplicated[address:address + 26] == b"\xff" * 26
+)
+boot_duplicated[duplicate_boot:duplicate_boot + 26] = (
+    boot_duplicated[boot_handoff:boot_handoff + 26]
+)
+boot_duplicated_path = BUILD_ROOT / "resolver-boot-duplicated.bin"
+boot_duplicated_path.write_bytes(boot_duplicated)
+
 check(
     "on-device resolver fails closed on missing and ambiguous dependencies",
-    run_resolver(command5_damaged_path)[0] == -2
+    run_resolver(command5_damaged_path)[:2] == (-2, boot_handoff)
     and run_resolver(command5_duplicated_path)[0] == -2
-    and run_resolver(class_route_ambiguous_path)[0] == -11,
+    and run_resolver(class_route_ambiguous_path)[0] == -11
+    and run_resolver(boot_duplicated_path)[:2] == (-1, 0xFFFFFFFF),
 )
 
 def run_core_simulator() -> None:
@@ -489,7 +508,7 @@ four_resource_image[row4:row4 + 10] = b"\0" * 10
 four_resource_path = BUILD_ROOT / "resolver-four-resource.bin"
 four_resource_path.write_bytes(four_resource_image)
 four_resource_contract = resolve_request_signer_contract(bytes(four_resource_image))
-four_resource_status, four_resource_words = run_resolver(four_resource_path)
+four_resource_status, _, four_resource_words = run_resolver(four_resource_path)
 check(
     "primary diagnostic response routing is independent of optional fifth resource",
     four_resource_contract["signer_abi"]["resource_row_count"] == 4
@@ -523,9 +542,42 @@ check(
     not damaged_probe["compatible"]
     and damaged_probe["components"]["identity"]["status"] == "resolved"
     and damaged_probe["components"]["request"]["status"] == "resolved"
+    and damaged_probe["components"]["receive"]["status"] == "resolved"
     and damaged_probe["components"]["signer_abi"]["status"] == "missing-or-ambiguous"
     and damaged_probe["components"]["memory"]["status"] == "resolved"
     and damaged_probe["components"]["memory"]["value"] == CANONICAL_MEMORY,
+)
+
+onboard_out = BUILD_ROOT / "onboard-registered"
+machine_signature = inspect.signature(verify_request_signer_target)
+machine_calls: list[inspect.BoundArguments] = []
+
+
+def _capture_machine_call(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    bound = machine_signature.bind(*args, **kwargs)
+    machine_calls.append(bound)
+    return {"status": "verified-local-execution", "scenario_count": 0}
+
+
+with (
+    mock.patch.object(onboard_signer, "simulate_candidate", return_value={"status": "verified"}),
+    mock.patch.object(
+        onboard_signer, "verify_request_signer_target", side_effect=_capture_machine_call,
+    ),
+):
+    onboard_report, onboard_status = onboard_signer.onboard(
+        SPECS[CAMRY_TARGET]["image"], onboard_out,
+    )
+check(
+    "registered target onboarding passes every required machine-verification argument",
+    onboard_status == 0
+    and onboard_report["status"] == "self-resolved-compatible"
+    and len(machine_calls) == 1
+    and machine_calls[0].arguments["target"] == CAMRY_TARGET
+    and machine_calls[0].arguments["output_dir"] == onboard_out.resolve() / "machine"
+    and machine_calls[0].arguments["staging_path"].is_file()
+    and machine_calls[0].arguments["resident_path"].is_file()
+    and machine_calls[0].arguments["helper_path"].is_file(),
 )
 try:
     resolve_request_signer_contract(bytes(damaged_image))

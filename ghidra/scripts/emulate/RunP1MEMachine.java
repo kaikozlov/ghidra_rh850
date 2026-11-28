@@ -12370,6 +12370,14 @@ public class RunP1MEMachine extends GhidraScript {
                         available = init.hex == null ? 0 : (int) Math.min(16, base + size - resolved);
                     }
                 }
+                // Executable artifacts are scenario-initialized RAM as well.
+                for (ArtifactLoad load : scenario.artifacts) {
+                    long base = parseUnsigned(load.address);
+                    long end = base + Files.size(Path.of(load.path));
+                    if (load.executable && resolved >= base && resolved < end) {
+                        available = Math.max(available, (int) Math.min(16, end - resolved));
+                    }
+                }
                 if (region == null || !region.executable || !"rw".equals(region.access)
                         || available < 2) {
                     throw new IllegalArgumentException(

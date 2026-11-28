@@ -258,12 +258,17 @@ def check_dynamic_request_signer_targets(output_root: Path) -> None:
     build_dir = output_root / "dynamic-request-signer-build"
     metadata = signer_builder.build_request_signer(target=targets[0], output_dir=build_dir)
     helper_path = build_dir / metadata["helper"]["path"]
+    staging_path = build_dir / metadata["staging"]["path"]
+    resident_path = build_dir / metadata["resident"]["path"]
     for target in targets:
         spec = target_spec(target)
         result = verify_request_signer_target(
             target=target,
             contract=spec["contract"],
             helper_path=helper_path,
+            staging_path=staging_path,
+            staging=metadata["staging"],
+            resident_path=resident_path,
             output_dir=output_root / "dynamic-request-signer" / target,
         )
         if result["codeflash_sha256"] != spec["sha256"]:
