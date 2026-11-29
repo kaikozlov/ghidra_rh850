@@ -685,13 +685,11 @@ The poll marker aliases a compiler-owned C label once outside the loop. The
 CodeFlash suite exercises fallback and idle-fast behavior using the canonical
 `-Os` resident build.
 
-The shared resident services a pending private-ring record immediately only
-while the foreground flag is clear and TAUJ0 channel 3 has more than 240,000
-counts (3 ms of the 5-ms interval) remaining; it rechecks the flag before
-helper entry. The complete stock foreground schedule and tick update remain
-unchanged, followed by the ordinary signer call as the fallback. The builder
-proves the common timer table, channel-3 reload stores, mode initializer, and
-foreground machine shape in every registered CodeFlash image.
+The shared resident services a pending private-ring record immediately while
+the foreground flag is clear; it rechecks the flag before helper entry. The
+complete stock foreground schedule and tick update remain unchanged, followed
+by the ordinary signer call as the fallback. The builder proves the foreground
+machine shape in every registered CodeFlash image.
 
 For a newly acquired 1-MiB EPS CodeFlash dump, use the dump-driven onboarding
 command before adding registry metadata:
@@ -718,10 +716,10 @@ the payload. The host resolver remains the stricter onboarding gate and records
 the exact dump contract, including lower route-map and completion-path validation.
 
 The compiled simulator ELF is reused for separate clean-process fallback and
-timer-bounded idle executions against the supplied image. For an exact
+idle executions against the supplied image. For an exact
 registered target, onboarding also generates the target-neutral P1M-E scenarios
 from the resolved contract and executes the staging stage itself (resolution,
-install, stock return, and stranded fail loop), TAUJ, freshness, request
+install, stock return, and stranded fail loop), freshness, request
 publication, native `0x777` receive→foreground, response transmit, and ICU-S
 submit/input/output behavior. An otherwise compatible unregistered image
 reports `not-run-unregistered-analysis-target` until exact MCU/project metadata

@@ -179,36 +179,6 @@ def _shadow_copy_scenario(contract: dict[str, Any]) -> dict[str, Any]:
         ],
     )
 
-
-
-def _tauj_scenario(contract: dict[str, Any]) -> dict[str, Any]:
-    entry = contract["execution"]["idle_fast"]["mode_initializer"]
-    return _scenario(
-        name="tss3-dynamic-tauj0-mode-initialization",
-        entry=_resolved("tss3-tauj0-mode-initializer", entry),
-        contract=contract,
-        max_instructions=500,
-        memory=[],
-        checks=[
-            _return_check(),
-            {
-                "name": "firmware selects undivided TAUJ0 prescalers",
-                "kind": "memory",
-                "address": "0xFFE50090",
-                "size": 2,
-                "equals_hex": "0000",
-            },
-            {
-                "name": "firmware clears TAUJ0 channel-3 mode",
-                "kind": "memory",
-                "address": "0xFFE5008C",
-                "size": 2,
-                "equals_hex": "0000",
-            },
-        ],
-    )
-
-
 def _freshness_scenario(contract: dict[str, Any]) -> dict[str, Any]:
     signer = contract["signer_abi"]
     descriptor = bytes.fromhex("1122334455667788") + bytes.fromhex("01000204")
@@ -1563,7 +1533,6 @@ def request_signer_machine_scenarios(
             resident_path=resident_path, helper_path=helper_path,
         ),
         _shadow_copy_scenario(contract),
-        _tauj_scenario(contract),
         _freshness_scenario(contract),
         _ring_scenario(contract),
         _receive_scenario(contract),

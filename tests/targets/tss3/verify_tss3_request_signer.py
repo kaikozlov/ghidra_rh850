@@ -327,8 +327,6 @@ expected_foreground_flag = shifted_displacement & 0xFFFFFFFF
 check(
     "foreground flag address follows the stock test/clear displacement",
     foreground_shifted_contract["execution"]["foreground_flag"] == expected_foreground_flag
-    and foreground_shifted_contract["execution"]["idle_fast"]["foreground_flag_address"]
-        == expected_foreground_flag
     and foreground_shifted_contract["runtime_config"]["runtime_geometry"]
         == (camry_contract["request"]["ring_words"] | ((shifted_displacement & 0xFFFF) << 16))
     and foreground_shifted_status == 0

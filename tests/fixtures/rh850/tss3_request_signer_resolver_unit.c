@@ -122,14 +122,21 @@ int main(void)
         }
     }
 
-    /* Byte readers also accept an unaligned buffer. */
-    image[1] = 0xfe;
+    /* Halfword-aligned reads also accept non-word-aligned (2 mod 4) offsets. */
+    image[2] = 0xfe;
+    image[3] = 0xff;
+    image[4] = 0x34;
+    image[5] = 0x12;
+    assert(read16(image + 2) == 0xfffeu);
+    assert((int16_t)read16(image + 2) == -2);
+    assert(read32(image + 2) == 0x1234fffeu);
+
+    /* Odd instruction addresses are rejected before reading. */
+    image[1] = 0x80;
     image[2] = 0xff;
-    image[3] = 0x34;
-    image[4] = 0x12;
-    assert(read16(image + 1) == 0xfffeu);
-    assert((int16_t)read16(image + 1) == -2);
-    assert(read32(image + 1) == 0x1234fffeu);
+    image[3] = 0x20;
+    image[4] = 0x00;
+    assert(!is_jarl22(image, 1));
 
     address = CODEFLASH_SIZE - 4u;
     image[address] = 0xbf;

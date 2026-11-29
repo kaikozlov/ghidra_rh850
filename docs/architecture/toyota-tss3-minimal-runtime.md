@@ -65,9 +65,10 @@ Header nibbles `8..B` are intentionally invalid ISO-TP PCI types, so no CanTp
 reassembly, PduR copying, DCM buffer, service lookup, or diagnostic response
 state is part of the recurring request path.
 
-The resident executes the target's stock foreground calls unchanged. It may
-service pending private-ring records in a timer-bounded idle window; the outer
-post-foreground call remains the fallback.
+The resident executes the target's stock foreground calls unchanged. It
+services pending private-ring records from the idle foreground poll, so a
+helper run overlapping the next tick delays that tick by its remaining
+duration; the post-foreground call remains the fallback.
 ### Shared P1M-E RAM-execution invariant
 
 This runtime does not depend on a Camry-only processor feature. Camry F33 and

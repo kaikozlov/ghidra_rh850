@@ -1094,7 +1094,7 @@ tools/toyota ram onboard path/to/CodeFlash.bin
 
 Its two clean simulator processes share one linked ELF: one reaches the
 GlobalRAM helper through the complete post-foreground fallback, the other
-through the timer-bounded idle branch. Boot, context, startup-final, and
+through the idle branch. Boot, context, startup-final, and
 hardware-heavy foreground callees are explicit generated overlays; their
 preimages remain bound to the supplied dump.
 

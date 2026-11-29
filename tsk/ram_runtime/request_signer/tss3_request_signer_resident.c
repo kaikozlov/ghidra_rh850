@@ -3,9 +3,9 @@
  *
  * The staging shell writes one machine-resolved runtime config from active
  * CodeFlash. This resident walks the stock startup and foreground schedules
- * recovered from those machine roles. It services pending
- * private-ring records after checking an idle window, with the outer
- * end-of-tick helper call retained as the fallback.
+ * recovered from those machine roles. It services pending private-ring
+ * records from the idle foreground poll, with the end-of-tick helper call
+ * retained as the fallback.
  *
  * tss3_request_signer_resident.S keeps only the architectural entry stub: it
  * installs the application CPU context before any compiled prologue or stack
@@ -19,11 +19,6 @@
 /* Resident private-state markers shared with build_tss3_request_signer.py. */
 #define STATE_MAGIC 0x4C433841u /* little-endian "A8CL" */
 #define STATE_VERSION 3u
-
-/* Shared TAUJ0 channel-3 interval counter: pending private-ring records are
- * serviced only while more than 3 ms of the stock interval remains. */
-#define TAUJ0CNT3_ADDRESS 0xFFE5001Cu
-#define TAUJ0_IDLE_MINIMUM_COUNTS 240000u
 
 /* Only the GlobalRAM helper is far; other calls keep their ordinary encoding. */
 extern void helper_entry(void) __attribute__((long_call));
@@ -84,7 +79,6 @@ void resident_forever(void)
     const SignerConfig *config = SIGNER_CONFIG;
     volatile uint8_t *tick_flag = (volatile uint8_t *)(uintptr_t)(uint32_t)(int32_t)
         config->runtime_geometry.foreground_flag_displacement;
-    const volatile uint32_t *idle_timer = (const volatile uint32_t *)TAUJ0CNT3_ADDRESS;
     const uint8_t tick_mask = (uint8_t)(1u << TICK_FLAG_BIT);
 
     __asm__ goto(
@@ -98,13 +92,11 @@ tick_wait:
         __asm__ volatile("" ::: "memory");
 
         if ((*tick_flag & tick_mask) == 0) {
-            /* Service a pending private-ring record immediately when the shared
-             * TAUJ0 channel-3 interval has more than 3 ms remaining. The second
-             * flag check closes the expiry/reload race. The post-foreground
+            /* Service a pending private-ring record immediately. The second
+             * flag check closes the set-while-loading race. The post-foreground
              * call below remains the fallback after foreground work. Neither
              * entry path bounds the helper's complete drain duration. */
             if (*config->ring_producer != config->state_base->cursor
-                && *idle_timer > TAUJ0_IDLE_MINIMUM_COUNTS
                 && (*tick_flag & tick_mask) == 0) {
                 helper_entry();
             }

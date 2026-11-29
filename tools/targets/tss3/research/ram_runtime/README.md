@@ -618,10 +618,9 @@ continuations must be ordered and repeat the sequence nibbles.
 
 The canonical builder emits one self-selecting payload for Camry, Crown, and
 Corolla H/F under one interface. While the stock foreground flag is clear, the
-resident services pending private-ring records only when the shared TAUJ0
-channel-3 down-counter has more than 3 ms remaining, with a second flag check
-before helper entry. The unchanged stock foreground schedule and tick update
-run normally, and the post-foreground helper call remains the fallback.
+resident services pending private-ring records immediately, with a second flag
+check before helper entry. The unchanged stock foreground schedule and tick
+update run normally, and the post-foreground helper call remains the fallback.
 Completed requests are signed once with selector-4 command 5 and answered by
 one classic standard-`0x7A9` response. The path uses no CanTp/DCM flow control,
 SecOC bypass, or resident-side `0x08A`/B6 transmit.

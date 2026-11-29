@@ -1,8 +1,8 @@
 /*
  * Shared TSS3 request signer helper.
  *
- * The resident checks an idle window before entry, or invokes this after stock
- * foreground work. This drain loop does not recheck the timer or tick flag.
+ * The resident invokes this from its idle foreground poll or after stock
+ * foreground work. This drain loop does not recheck the tick flag.
  * The private cursor does not modify stock consumer state.
  *
  * Four classic 0x777 records carry application[0..27]. Fragment zero restarts

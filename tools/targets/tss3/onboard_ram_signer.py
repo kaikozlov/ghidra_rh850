@@ -292,7 +292,7 @@ def simulate_candidate(
     idle_expected = (
         "UNIVERSAL_DUMP_IDLE "
         f"STATE=0x{STATE_MAGIC:x} VERSION={STATE_VERSION} INIT=1 TICK=0 "
-        f"COUNTER=300000 CONTEXT=0x43545831 STARTUP=0x53544152 {resident_sp_expected}"
+        f"CONTEXT=0x43545831 STARTUP=0x53544152 {resident_sp_expected}"
     )
     idle_gdb = (
         f"break *0x{resident_handoff:08X}",
@@ -306,15 +306,14 @@ def simulate_candidate(
         "continue",
         f"set {{unsigned char}}0x{foreground_flag:08X} = 0",
         f"set {{unsigned short}}0x{producer:08X} = 5",
-        "set {unsigned int}0xFFE5001C = 300000",
         f"break *0x{helper_base:08X}",
         "continue",
         "delete breakpoints",
         (
             f'printf "UNIVERSAL_DUMP_IDLE STATE=0x%x VERSION=%u INIT=%u TICK=%u '
-            f'COUNTER=%u CONTEXT=0x%x STARTUP=0x%x SP=0x%x\\n", *(unsigned int *)0x{state:08X}, '
+            f'CONTEXT=0x%x STARTUP=0x%x SP=0x%x\\n", *(unsigned int *)0x{state:08X}, '
             f'*(unsigned char *)0x{state + 4:08X}, *(unsigned char *)0x{state + 5:08X}, '
-            f'*(unsigned char *)0x{tick:08X}, *(unsigned int *)0xFFE5001C, '
+            f'*(unsigned char *)0x{tick:08X}, '
             f'*(unsigned int *)0x{CONTEXT_MARKER:08X}, *(unsigned int *)0x{STARTUP_MARKER:08X}, $sp'
         ),
     )

@@ -19,6 +19,19 @@
 #define HELPER_BASE 0xFEF07C00u
 #define HELPER_END 0xFEF08000u
 #define HELPER_CODE_LIMIT 0x398u
+#define HELPER_SPAN (HELPER_END - HELPER_BASE)
+#define HELPER_LO_MASK (~(HELPER_SPAN - 1u) & 0xffffu)
+#define HELPER_LO_BASE (HELPER_BASE & 0xffffu)
+#define HELPER_HI (HELPER_BASE >> 16)
+_Static_assert(HELPER_END > HELPER_BASE && (HELPER_SPAN & (HELPER_SPAN - 1u)) == 0u,
+               "helper transit span must be a power of two");
+_Static_assert((HELPER_BASE & (HELPER_SPAN - 1u)) == 0u,
+               "helper transit base must align to its span");
+_Static_assert(((HELPER_END - 1u) >> 16) == HELPER_HI,
+               "helper transit range must stay within one 64 KiB page");
+_Static_assert(((HELPER_BASE >> 8) & 0xffu) > 0x07u &&
+               (((HELPER_END - 1u) >> 8) & 0xffu) < 0xf0u,
+               "helper transit low halfword must route to default scan branch");
 
 #define ARRAY_SIZE(values) (sizeof(values) / sizeof((values)[0]))
 #define BOOT_CALL_COUNT 5u
@@ -147,15 +160,19 @@ static const uint8_t coordinator_tail_pattern[] = {
     0,
 };
 
-static uint16_t read16(const uint8_t *p)
+/* Resolver reads target halfword-aligned CodeFlash offsets: halfwords load
+ * natively and 32-bit words decompose into two halfword loads because anchors
+ * may sit at 2 mod 4. */
+static inline __attribute__((always_inline)) uint16_t read16(const uint8_t *p)
 {
-    return (uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8);
+    uint16_t value;
+    __builtin_memcpy(&value, __builtin_assume_aligned(p, 2), sizeof value);
+    return value;
 }
 
-static uint32_t read32(const uint8_t *p)
+static inline __attribute__((always_inline)) uint32_t read32(const uint8_t *p)
 {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    return (uint32_t)read16(p) | ((uint32_t)read16(p + 2u) << 16);
 }
 
 /* Target of the `jarl disp22, lp` at address, or UINT32_MAX when that is not
@@ -165,7 +182,7 @@ static uint32_t jarl22_target(const uint8_t *image, uint32_t address)
     uint32_t instruction;
     int32_t high;
 
-    if (address > CODEFLASH_SIZE - 4u) {
+    if ((address & 1u) != 0u || address > CODEFLASH_SIZE - 4u) {
         return UINT32_MAX;
     }
     instruction = read32(image + address);
@@ -377,15 +394,19 @@ int32_t resolve_request_signer_image(
     *stock_handoff = UINT32_MAX;
     for (offset = 0; offset + SCAN_MARGIN <= CODEFLASH_SIZE; offset += 2u) {
         const uint8_t *p = image + offset;
-        uint32_t word = read32(p);
-        uint16_t first = (uint16_t)word;
+        uint16_t first = read16(p);
+        uint32_t word;
 
-        if (word == 0x00610782u && /* prepare {r29, lp}, 1 */
-            jarl22_run(image, offset + 4u, BOOT_CALL_COUNT) == BOOT_CALL_COUNT &&
-            read16(image + offset + 24u) == 0x51e0u) {
-            record_hit(&boot, offset);
-        }
-        if (first == 0x0780u) {
+        /* Every candidate class is keyed on the high byte of the first
+         * halfword; one load and a dispatch reject the common offset. */
+        switch (first >> 8) {
+        case 0x07:
+            word = read32(p);
+            if (word == 0x00610782u && /* prepare {r29, lp}, 1 */
+                jarl22_run(image, offset + 4u, BOOT_CALL_COUNT) == BOOT_CALL_COUNT &&
+                read16(image + offset + 24u) == 0x51e0u) {
+                record_hit(&boot, offset);
+            }
             if (word == 0x00210780u) {
                 unsigned calls = jarl22_run(image, offset + 4u, COORDINATOR_CALL_LIMIT);
                 q = offset + 4u + 4u * calls;
@@ -398,36 +419,47 @@ int32_t resolve_request_signer_image(
             if (word == 0xf1e10780u && pattern_matches(p, producer_pattern)) {
                 record_hit(&producer, offset);
             }
-        }
-        if (first == 0xf006u && pattern_matches(p, freshness_pattern)) {
-            record_hit(&freshness, offset);
-        }
-        if (first == 0x0786u) {
-            if (pattern_matches(p, command5_pattern)) {
-                record_hit(&command5, offset);
+            if (first == 0x0786u) {
+                if (pattern_matches(p, command5_pattern)) {
+                    record_hit(&command5, offset);
+                }
+                if (pattern_matches(p, lower_can_pattern)) {
+                    record_hit(&lower_can, offset);
+                }
             }
-            if (pattern_matches(p, lower_can_pattern)) {
-                record_hit(&lower_can, offset);
-            }
-        }
-        if ((word & 0xff00ffffu) == 0xff00ff00u && p[2u] != 0xffu &&
-            p[4u] == 0xffu && (p[5u] == 0xffu || p[5u] < 0x20u)) {
-            record_hit(&class_route, offset);
-        }
-        if (p[1u] == 0u && p[0u] != 0u && read16(p + 2u) == 258u &&
-            resource_table_shape(p)) {
-            record_hit(&resources, offset);
-        }
-        if ((offset & 3u) == 0u) {
-            if (word == 0x7a9u && pattern_matches(p, diagnostic_pattern)) {
+            if ((offset & 3u) == 0u && word == 0x7a9u &&
+                pattern_matches(p, diagnostic_pattern)) {
                 record_hit(&diagnostic_tx, offset);
             }
-            if (word == 0u && pattern_matches(p, mpu_pattern)) {
+            break;
+        case 0xf0:
+            if (first == 0xf006u && pattern_matches(p, freshness_pattern)) {
+                record_hit(&freshness, offset);
+            }
+            break;
+        case 0xff:
+            if (first == 0xff00u && (read16(p + 2u) & 0xff00u) == 0xff00u &&
+                p[2u] != 0xffu && p[4u] == 0xffu &&
+                (p[5u] == 0xffu || p[5u] < 0x20u)) {
+                record_hit(&class_route, offset);
+            }
+            break;
+        case 0x00:
+            if (first != 0u) {
+                if (read16(p + 2u) == 258u && resource_table_shape(p)) {
+                    record_hit(&resources, offset);
+                }
+            } else if ((offset & 3u) == 0u && read16(p + 2u) == 0u &&
+                       pattern_matches(p, mpu_pattern)) {
                 record_hit(&mpu_table, offset);
             }
-            if (word >= HELPER_BASE && word < HELPER_END) {
+            break;
+        default:
+            if ((first & HELPER_LO_MASK) == HELPER_LO_BASE && (offset & 3u) == 0u &&
+                read16(p + 2u) == HELPER_HI) {
                 mpu_table = CODEFLASH_SIZE; /* a stock pointer into the helper transit area */
             }
+            break;
         }
     }
     if (boot < CODEFLASH_SIZE) {
@@ -517,6 +549,7 @@ int32_t resolve_request_signer_image(
         capacity_table =
             tp + (uint32_t)((int16_t)read16(image + producer + 44u) & -2);
         if (!recover_ring_producer(image, producer, gp, &ring_producer) ||
+            (capacity_table & 1u) != 0u ||
             capacity_table < 0x100u || capacity_table + 2u > CODEFLASH_SIZE ||
             ring_producer < LOCAL_RAM_BASE || ring_producer >= LOCAL_RAM_END) {
             return -8;

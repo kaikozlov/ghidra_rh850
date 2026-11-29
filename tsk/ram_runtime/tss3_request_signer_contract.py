@@ -23,10 +23,6 @@ RESIDENT_LIMIT = 0x20C
 HELPER_TRANSIT_BASE = 0xFEF07C00
 HELPER_TRANSIT_LIMIT = 0x400
 HELPER_CODE_LIMIT = 0x398
-TAUJ0CNT3 = 0xFFE5001C
-TAUJ0_CH3_COUNT_HZ = 80_000_000
-TAUJ0_CH3_STEADY_COUNTS = 400_000
-IDLE_FAST_MIN_COUNTS = 240_000
 REQUEST_RECEIVE_FIFO = 5
 REQUEST_INTERRUPT_CHANNEL = 187
 REQUEST_INTBP = 0x00020200
@@ -171,57 +167,6 @@ def resolve_identity(image: bytes) -> dict[str, Any]:
     }
 
 
-def resolve_idle_fast_contract(image: bytes) -> dict[str, Any]:
-    timer_tables = []
-    for offset in range(0, len(image) - 32 + 1, 4):
-        terms = struct.unpack_from("<8I", image, offset)
-        if (terms[0], terms[2], terms[4], terms[6]) == (
-            16_000, 32_000, 80_000, TAUJ0_CH3_STEADY_COUNTS,
-        ):
-            timer_tables.append((offset, terms))
-    _need(len(timer_tables) == 1, f"expected one TAUJ0 interval table, found {len(timer_tables)}")
-    timer_table, terms = timer_tables[0]
-
-    encoded_disp = ((timer_table + 6 * 4) & 0xFFFF) + 1
-    reload_pattern = (
-        bytes.fromhex("400e0300210f")
-        + struct.pack("<H", encoded_disp & 0xFFFF)
-        + bytes.fromhex("5f0a070d")
-    )
-    reload_sites = [
-        offset for offset in range(0, len(image) - len(reload_pattern) + 1, 2)
-        if image[offset:offset + len(reload_pattern)] == reload_pattern
-        and bytes.fromhex("40f6e5ff") in image[max(0, offset - 40):offset]
-    ]
-    _need(len(reload_sites) == 2, f"expected two TAUJ0 channel-3 reload stores, found {len(reload_sites)}")
-
-    mode_prefix = bytes.fromhex("40f6e5ff000ac804")
-    mode_sites = [
-        offset for offset in range(0, len(image) - 0x26 + 1, 2)
-        if image[offset:offset + len(mode_prefix)] == mode_prefix
-        and image[offset + 0x12:offset + 0x14] == bytes.fromhex("c004")
-        and image[offset + 0x18:offset + 0x1A] == bytes.fromhex("c204")
-        and image[offset + 0x1A:offset + 0x1C] == bytes.fromhex("c404")
-        and image[offset + 0x24:offset + 0x26] == bytes.fromhex("c604")
-    ]
-    _need(len(mode_sites) == 1, f"expected one TAUJ0 mode initializer, found {len(mode_sites)}")
-
-    return {
-        "timer": "TAUJ0 channel 3",
-        "counter": "TAUJ0CNT3",
-        "counter_address": TAUJ0CNT3,
-        "count_hz": TAUJ0_CH3_COUNT_HZ,
-        "steady_counts": terms[6],
-        "steady_period_us": terms[6] * 1_000_000 // TAUJ0_CH3_COUNT_HZ,
-        "direction": "down",
-        "minimum_remaining_counts": IDLE_FAST_MIN_COUNTS,
-        "minimum_remaining_us": IDLE_FAST_MIN_COUNTS * 1_000_000 // TAUJ0_CH3_COUNT_HZ,
-        "timer_table": timer_table,
-        "reload_stores": reload_sites,
-        "mode_initializer": mode_sites[0],
-    }
-
-
 def resolve_execution_contract(image: bytes) -> dict[str, Any]:
     candidates: list[tuple[int, int, list[int], int, int]] = []
     for base in range(0, len(image) - 0x80, 2):
@@ -308,12 +253,6 @@ def resolve_execution_contract(image: bytes) -> dict[str, Any]:
     profile_gate = ((_u16(loop, 0x10) << 16) + (_s16(loop, 0x14) & ~1)) & 0xFFFFFFFF
     tick_counter = (gp + _s16(loop, 0x52)) & 0xFFFFFFFF
     foreground_calls = [jarl22_target(image, foreground + offset) for offset in FOREGROUND_CALL_OFFSETS]
-    idle_fast = resolve_idle_fast_contract(image)
-    idle_fast.update({
-        "foreground_flag": f"{foreground_flag:08X} bit{TICK_FLAG_BIT}",
-        "foreground_flag_address": foreground_flag,
-        "foreground_flag_bit": TICK_FLAG_BIT,
-    })
 
     return {
         "coordinator": coordinator,
@@ -333,7 +272,6 @@ def resolve_execution_contract(image: bytes) -> dict[str, Any]:
         "foreground_calls": foreground_calls,
         "gp": gp,
         "tp": tp,
-        "idle_fast": idle_fast,
     }
 
 
