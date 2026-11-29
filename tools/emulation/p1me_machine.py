@@ -498,6 +498,29 @@ def _validate_icus_startup_stub(value: Any, context: str) -> dict[str, Any] | No
     return value
 
 
+def _validate_icus_tag_stub(value: Any, context: str) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise P1MEMachineError(f"{context}: expected an object")
+    fields = {"evidence", "step_hsb_cycles", "output_hex"}
+    _require_keys(value, allowed=fields, required=fields, context=context)
+    if not isinstance(value["evidence"], str) or not value["evidence"].strip():
+        raise P1MEMachineError(f"{context}: explicit tag-stub evidence or assumption is required")
+    cycles = value["step_hsb_cycles"]
+    if type(cycles) is not int or not 0 < cycles <= 0x7FFFFFFFFFFFFFFF:
+        raise P1MEMachineError(f"{context}: step_hsb_cycles must be a positive signed-64 integer")
+    output = value["output_hex"]
+    if (
+        not isinstance(output, str)
+        or len(output) != 32
+        or any(digit not in "0123456789abcdefABCDEF" for digit in output)
+    ):
+        raise P1MEMachineError(f"{context}: output_hex must be sixteen bytes")
+    value["output_hex"] = output.lower()
+    return value
+
+
 def _validate_steps(rows: Any, context: str, *, expand: bool = True) -> list[dict[str, Any]]:
     steps = _require_list(rows, context)
     checkpoints: set[str] = set()
@@ -535,6 +558,39 @@ def _validate_steps(rows: Any, context: str, *, expand: bool = True) -> list[dic
             if row["checkpoint"] not in checkpoints:
                 raise P1MEMachineError(f"{item_context}: restore names an unknown checkpoint")
             normalized.append(row)
+        elif kind == "enter":
+            _require_keys(
+                row,
+                allowed={"kind", "address", "registers", "memory"},
+                required={"kind", "address"},
+                context=item_context,
+            )
+            if not checkpoints:
+                raise P1MEMachineError(f"{item_context}: enter requires a prior checkpoint")
+            try:
+                address = int(row["address"], 0)
+            except (TypeError, ValueError) as exc:
+                raise P1MEMachineError(
+                    f"{item_context}: address must be a 32-bit integer string",
+                ) from exc
+            if not isinstance(row["address"], str) or not 0 <= address <= 0xFFFFFFFF:
+                raise P1MEMachineError(
+                    f"{item_context}: address must be a 32-bit integer string",
+                )
+            registers = row.get("registers", {})
+            if not isinstance(registers, dict) or any(
+                not isinstance(name, str) or not isinstance(value, str)
+                for name, value in registers.items()
+            ):
+                raise P1MEMachineError(
+                    f"{item_context}: registers must map register names to integer strings",
+                )
+            normalized.append({
+                **row,
+                "address": hex(address),
+                "registers": registers,
+                "memory": _validate_memory_rows(row.get("memory", []), f"{item_context}.memory"),
+            })
         elif kind == "trial":
             _require_keys(
                 row,
@@ -699,6 +755,7 @@ def _validate_reset_replay(
         "hsb_cycles_per_instruction": fragment["hsb_cycles_per_instruction"],
         "dataflash_cells": fragment["dataflash_cells"],
         "icus_startup_stub": fragment["icus_startup_stub"],
+        "icus_tag_stub": fragment["icus_tag_stub"],
         "dma_master_rewrite_assumption": fragment["dma_master_rewrite_assumption"],
     }
 
@@ -759,7 +816,7 @@ def _load_scenario(path: Path, *, expand: bool) -> dict[str, Any]:
         "stop_addresses", "gpr_fill", "registers", "memory", "pre_reset_memory",
         "artifacts", "checks", "expected_fault", "expected_termination", "events",
         "peripheral_file", "bounded_entries", "bounded_edges",
-        "hsb_cycles_per_instruction", "dataflash_cells", "icus_startup_stub",
+        "hsb_cycles_per_instruction", "dataflash_cells", "icus_startup_stub", "icus_tag_stub",
         "dma_master_rewrite_assumption", "steps", "compare_operands",
         "input_derived_table_indices", "reset_replay", "event_socket",
         "snapshot_outputs", "engine", "instruction_trace_start_step",
@@ -894,6 +951,9 @@ def _load_scenario(path: Path, *, expand: bool) -> dict[str, Any]:
         ),
         "icus_startup_stub": _validate_icus_startup_stub(
             raw.get("icus_startup_stub"), f"{scenario_path}.icus_startup_stub",
+        ),
+        "icus_tag_stub": _validate_icus_tag_stub(
+            raw.get("icus_tag_stub"), f"{scenario_path}.icus_tag_stub",
         ),
         "dma_master_rewrite_assumption": dma_rewrite,
         "events": _validate_events(raw.get("events", []), f"{scenario_path}.events", expand=expand),

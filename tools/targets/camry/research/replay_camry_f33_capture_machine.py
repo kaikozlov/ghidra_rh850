@@ -221,6 +221,38 @@ READINESS_MODE_CHECKS = (
 )
 END_MODE_CHECKS = READINESS_MODE_CHECKS
 
+# Application state once the foreground has run one tick.
+BOOT_CHECKS = (
+    {
+        "name": "desired mode below programming band",
+        "kind": "memory", "address": "0xfebee8cc", "size": 4,
+        "equals_hex": "00010000",
+    },
+    {
+        "name": "active mode below programming band",
+        "kind": "memory", "address": "0xfebe8c06", "size": 2,
+        "equals_hex": "0000",
+    },
+    *[
+        {
+            "name": f"{name} inactive",
+            "kind": "memory", "address": address, "size": size,
+            "equals_hex": "00" * size,
+        }
+        for name, address, size in (
+            ("direct crypto operation", "0xfebe5091", 2),
+            ("collected crypto operation", "0xfebe5096", 2),
+            ("test crypto operation", "0xfebe509b", 2),
+            ("DCM transaction context", "0xfebe5624", 32),
+        )
+    ],
+    {
+        "name": "RSCFD global operation status clear",
+        "kind": "memory", "address": "0xffd2008c", "size": 4,
+        "equals_hex": "00000000",
+    },
+)
+
 
 def build_replay_scenario(
     source: dict[str, Any],
@@ -259,36 +291,6 @@ def build_replay_scenario(
     for mutation in mutations:
         mutation_by_id[mutation.can_id].append(mutation)
 
-    boot_checks = [
-        {
-            "name": "desired mode below programming band",
-            "kind": "memory", "address": "0xfebee8cc", "size": 4,
-            "equals_hex": "00010000",
-        },
-        {
-            "name": "active mode below programming band",
-            "kind": "memory", "address": "0xfebe8c06", "size": 2,
-            "equals_hex": "0000",
-        },
-        *[
-            {
-                "name": f"{name} inactive",
-                "kind": "memory", "address": address, "size": size,
-                "equals_hex": "00" * size,
-            }
-            for name, address, size in (
-                ("direct crypto operation", "0xfebe5091", 2),
-                ("collected crypto operation", "0xfebe5096", 2),
-                ("test crypto operation", "0xfebe509b", 2),
-                ("DCM transaction context", "0xfebe5624", 32),
-            )
-        ],
-        {
-            "name": "RSCFD global operation status clear",
-            "kind": "memory", "address": "0xffd2008c", "size": 4,
-            "equals_hex": "00000000",
-        },
-    ]
     steps: list[dict[str, Any]] = [
         {
             "kind": "checkpoint",
@@ -331,7 +333,7 @@ def build_replay_scenario(
                 {"address": hex(FOREGROUND_WAIT), "count": 1},
             ],
             "events": [],
-            "checks": boot_checks,
+            "checks": list(BOOT_CHECKS),
         },
     ]
     for activation_index in range(DIAGNOSTIC_READY_EMPTY_CYCLES):

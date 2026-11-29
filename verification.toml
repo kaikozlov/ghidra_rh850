@@ -1197,6 +1197,10 @@ tests = [
 ]
 timeout = 600
 
+[suite.tss3_request_signer_lifecycle]
+tests = ["tests/targets/tss3/verify_tss3_request_signer_lifecycle.py"]
+timeout = 600
+
 [suite.ram_exec_boot_transitions]
 tests = ["tests/runtime/verify_ram_exec_boot_transitions.py"]
 

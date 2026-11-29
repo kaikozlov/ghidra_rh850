@@ -118,8 +118,9 @@ The host builder resolves and validates them from the supplied CodeFlash. The
 target-independent staging resolver independently scans the active 1-MiB
 CodeFlash, requires unique machine roles, and writes the 33-word boot/config
 handoff to retained RAM before any boot call. It carries no software ID, image
-hash, vehicle name, or precomputed firmware offset. The scan is about 27
-million instructions per image in the machine model.
+hash, vehicle name, or precomputed firmware offset. In the machine model the
+stage costs about 14.5 million instructions on Camry from the boot-select
+checkpoint to the installed resident.
 
 A missing or ambiguous role installs nothing: the stage jumps to the stock
 boot entry it recovered, which runs the five boot calls again. Without a
@@ -218,6 +219,39 @@ done/status/length and supplied output bytes only after exact command-five
 submission. It proves that each target's wrapper, helper checks, success counter,
 response packing, lower route, and modeled RSCFD transmit compose. It does not
 model provisioned-key cryptography, interrupt timing, or silicon.
+
+Two generated scenarios cold-start the compiled resident from its entry on
+exact CodeFlash. Four `0x777` frames arrive through the stock receive
+interrupt and command-5 completion is injected inside the stock wrapper's
+poll. The idle scenario services the frames from the idle poll and then
+replays one unpaired and one paired tick; the tick scenario raises the frames
+during a tick so that the end-of-tick fallback call signs them. The ten stock
+foreground calls are counting stand-ins.
+
+The lifecycle scenario runs the whole chain on exact CodeFlash: power-on to
+the stock boot's application select and 100 stock foreground ticks, then from
+that same checkpoint the stage, the resident's startup replay, a request, and
+100 staged ticks. Stock and staged windows drive interrupts, DMA, CSI, RSENT,
+TAUJ, FACI, and CAN at equal per-tick rates. The startup replay costs about
+25.8 million instructions. A request reaching the helper from the idle window
+is signed: the stock ICU-S service runs against a scripted engine that
+requests EIC292 for each feed block and the drain and EIC293 for completion,
+with scenario MAC bytes. With 2,000-cycle engine steps the last frame reaches
+the command-5 call in about 0.9 thousand instructions, the stock wrapper
+takes 19 thousand (3.7 thousand of them its own software), and response
+packing with the lower CAN write takes 0.3 thousand. One foreground tick is
+about 82 thousand instructions of work in a 273 thousand instruction period.
+A request that completes during a tick reaches the helper at the tick's end
+while that tick's dataflash program is still running (`FSTATR.FRDY` stays
+clear for about 136 thousand instructions after the tick's program command),
+and the stock NVM service does not suspend a running program. The helper
+holds an assembled transaction while `FRDY` is clear and signs it from the
+next entry that finds it ready: the tick-end request waits about 58 thousand
+instructions for its command-5 submission and gets the same signed response
+as the idle-window request. When the record at the private cursor fails its
+header/complement check or runs past the ring, the stock consumer has freed
+the ring and the producer has lapped the cursor; the helper moves the cursor
+to the producer and drops any partial assembly.
 
 The common memory placement was also checked rather than inferred from Camry.
 All five startup schedules call the same 36-byte copy loop: CodeFlash

@@ -521,6 +521,16 @@ public class RunP1MEMachine extends GhidraScript {
         List<IcusStartupResponse> responses;
     }
 
+    // An opt-in scripted MAC engine, not an ICU-S implementation. It answers
+    // the recovered command-five handshake with one interrupt per step; the
+    // sixteen output bytes are scenario data.
+    static final class IcusTagConfig {
+        String evidence;
+        long step_hsb_cycles;
+        String output_hex;
+        transient long[] outputWords;
+    }
+
     static final class ResetReplay {
         String scenario;
         List<MemoryInit> memory = new ArrayList<>();
@@ -528,6 +538,7 @@ public class RunP1MEMachine extends GhidraScript {
         Long hsb_cycles_per_instruction;
         List<FlashCellRange> dataflash_cells = new ArrayList<>();
         IcusStartupConfig icus_startup_stub;
+        IcusTagConfig icus_tag_stub;
         String dma_master_rewrite_assumption;
     }
 
@@ -568,6 +579,7 @@ public class RunP1MEMachine extends GhidraScript {
         String expected_termination;
         Long hsb_cycles_per_instruction;
         IcusStartupConfig icus_startup_stub;
+        IcusTagConfig icus_tag_stub;
         String dma_master_rewrite_assumption;
         boolean peripheral_file;
         List<String> bounded_entries;
@@ -583,7 +595,8 @@ public class RunP1MEMachine extends GhidraScript {
         List<ScenarioStep> steps = new ArrayList<>();
 
         boolean stubbed() {
-            return icus_startup_stub != null || dma_master_rewrite_assumption != null;
+            return icus_startup_stub != null || icus_tag_stub != null
+                || dma_master_rewrite_assumption != null;
         }
     }
 
@@ -598,6 +611,9 @@ public class RunP1MEMachine extends GhidraScript {
         String checkpoint;
         Long after_instructions;
         long max_instructions;
+        String address;
+        Map<String, String> registers = new LinkedHashMap<>();
+        List<MemoryInit> memory = new ArrayList<>();
         List<String> stop_addresses = new ArrayList<>();
         List<StopArrival> stop_after_arrivals = new ArrayList<>();
         List<ExternalEvent> events = new ArrayList<>();
@@ -3412,7 +3428,7 @@ public class RunP1MEMachine extends GhidraScript {
             READ_TSG = 1 << 8, READ_RSENT = 1 << 9, READ_FACI_STATUS = 1 << 10,
             READ_PORT_PIN = 1 << 11, READ_PORT_MASKED = 1 << 12, READ_CVM = 1 << 13,
             READ_PORT_INPUT = 1 << 14, READ_MODE_LATCH = 1 << 15, READ_ECMPS = 1 << 16,
-            READ_DCRA_SEED = 1 << 17, READ_PRIVILEGED = 1 << 18;
+            READ_DCRA_SEED = 1 << 17, READ_PRIVILEGED = 1 << 18, READ_ICUS_OUT = 1 << 19;
         private static final int COMPLETE_ADC_READ = 1, COMPLETE_RSENT_READ = 2;
         final GuardCapture pegCapture;
         final GuardCapture gramDmaCapture;
@@ -3467,6 +3483,7 @@ public class RunP1MEMachine extends GhidraScript {
         // interrupted write invalidates the emulator payload, not the source.
         boolean[] dataFlashPayloadInvalid;
         IcusStartupStub icusStartupStub;
+        IcusTagStub icusTagStub;
         final Set<String> dcraSeeded = new HashSet<>();
         boolean cvmEnableWritten;
         int flmdStage;
@@ -3754,6 +3771,7 @@ public class RunP1MEMachine extends GhidraScript {
                 default -> 0;
             };
             if ("ECMPS".equals(register.name)) effects |= READ_ECMPS;
+            if ("ICUSOUT".equals(register.name)) effects |= READ_ICUS_OUT;
             register.busReadEffects = effects;
             register.busReadable = register.access != null && register.access.contains("r");
             boolean hardwareBacking = register.read_value == null && !register.read_input;
@@ -3841,6 +3859,8 @@ public class RunP1MEMachine extends GhidraScript {
             if (faciDeadline != Long.MAX_VALUE) next = Math.min(next, faciDeadline - hsbCycles);
             if (icusStartupStub != null && icusStartupStub.deadline != Long.MAX_VALUE)
                 next = Math.min(next, icusStartupStub.deadline - hsbCycles);
+            if (icusTagStub != null && icusTagStub.deadline != Long.MAX_VALUE)
+                next = Math.min(next, icusTagStub.deadline - hsbCycles);
             if (rscfdRamInitDeadline != Long.MAX_VALUE) next = Math.min(next, rscfdRamInitDeadline - hsbCycles);
             return next;
         }
@@ -5015,6 +5035,7 @@ public class RunP1MEMachine extends GhidraScript {
                                 "supported DCRA modes are Ethernet/32-bit and DCRA0 SAEJ1850/8-bit");
                         }
                     }
+                    case READ_ICUS_OUT -> { if (icusTagStub != null) icusTagStub.readOutput(); }
                     default -> throw new AssertionError("unknown bus-read effect: " + effect);
                 }
             }
@@ -5362,6 +5383,7 @@ public class RunP1MEMachine extends GhidraScript {
             adc.reset();
             rsent.reset();
             if (icusStartupStub != null) icusStartupStub.reset();
+            if (icusTagStub != null) icusTagStub.reset();
             RegisterDef rscfdStatus = registersByName.get("GSTS");
             if (rscfdStatus != null && rscfdStatus.reset_classes.contains(resetClass)) {
                 rscfdRamInitDeadline = Math.addExact(
@@ -5707,6 +5729,9 @@ public class RunP1MEMachine extends GhidraScript {
                     if (icusStartupStub != null && icusStartupStub.handles(value)) {
                         icusStartupStub.validateCommand(thread, register, value);
                     }
+                    else if (icusTagStub != null && (value & 0xffff) == 5) {
+                        icusTagStub.validateCommand(thread, register, value);
+                    }
                     // Exact F33 8A8E4 issues (slot<<16)|7 for slots0..14;
                     // 8ACA8 issues the bare abort word3F. Accept writes only:
                     // neither operation has a simulated hardware reply.
@@ -5721,6 +5746,7 @@ public class RunP1MEMachine extends GhidraScript {
                 }
                 case ICUS_CONTROL -> {
                     if (icusStartupStub != null) icusStartupStub.validateAck(thread, register, value);
+                    if (icusTagStub != null) icusTagStub.validateAck(thread, register, value);
                 }
                 case RSCFD_TRANSMIT -> {
                     if ((value & 1) == 0) return;
@@ -6336,6 +6362,8 @@ public class RunP1MEMachine extends GhidraScript {
             if (icusStartupStub != null && icusStartupStub.deadline != Long.MAX_VALUE
                     && hsbCycles == icusStartupStub.deadline)
                 icusStartupStub.complete();
+            if (icusTagStub != null && icusTagStub.deadline == hsbCycles)
+                icusTagStub.step();
             if (dma.nextService <= hsbCycles) dma.advanceClock(thread);
         }
 
@@ -9818,6 +9846,8 @@ public class RunP1MEMachine extends GhidraScript {
                 initializeDataFlashCells(resetReplay.dataflash_cells);
                 if (resetReplay.icus_startup_stub != null)
                     icusStartupStub = new IcusStartupStub(resetReplay.icus_startup_stub);
+                if (resetReplay.icus_tag_stub != null)
+                    icusTagStub = new IcusTagStub(resetReplay.icus_tag_stub);
                 dma.masterRewriteAssumption = resetReplay.dma_master_rewrite_assumption;
                 configureExternalEvents(
                     thread, resetReplay.events, trace.instructions, EventOrigin.RESET);
@@ -10358,6 +10388,175 @@ public class RunP1MEMachine extends GhidraScript {
             }
         }
 
+        // An opt-in scripted MAC engine, not an ICU-S implementation: it follows
+        // the recovered command-five handshake, one interrupt per 16-byte feed
+        // block, one for the 16-byte drain and one for completion. The output is
+        // scenario data. Deadlines ride nextBusClockEdge/advanceClock like the
+        // ICU-S startup stub.
+        final class IcusTagStub {
+            static final int IDLE = 0, FEED = 1, DRAIN = 2, COMPLETE = 3;
+            final IcusTagConfig config;
+            final long[] parameters = new long[3]; // last three ICUSDAT words, oldest first
+            int paramCount;
+            int phase = IDLE;
+            int blocks, fed, served;
+            long deadline = Long.MAX_VALUE;
+
+            IcusTagStub(IcusTagConfig config) {
+                this.config = config;
+                if (config.evidence == null || config.evidence.isBlank()
+                        || config.step_hsb_cycles <= 0
+                        || config.output_hex == null || config.output_hex.length() != 32)
+                    throw new IllegalArgumentException(
+                        "ICU-S tag stub needs evidence, step_hsb_cycles and sixteen output bytes");
+                // output_hex lists the MAC bytes in transmission order; each
+                // ICUSOUT read returns four of them as one little-endian word.
+                config.outputWords = new long[4];
+                for (int index = 0; index < 4; index++)
+                    config.outputWords[index] = Integer.reverseBytes((int) parseUnsigned(
+                        "0x" + config.output_hex.substring(index * 8, index * 8 + 8))) & 0xffffffffL;
+            }
+
+            void event(String action, long word) {
+                JsonObject event = new JsonObject();
+                event.addProperty("kind", "icus-tag-stub-" + action);
+                event.addProperty("pc", hex32(pc(executionThread)));
+                event.addProperty("evidence", config.evidence);
+                event.addProperty("hsb_cycles", hsbCycles);
+                event.addProperty("instruction", trace.instructions);
+                if (word != 0) {
+                    event.addProperty("selector", (word >>> 16) & 0xffff);
+                    event.addProperty("command", word & 0xffff);
+                }
+                trace.deviceEvents.add(event);
+            }
+
+            void reset() {
+                phase = IDLE;
+                deadline = Long.MAX_VALUE;
+                paramCount = 0;
+                event("reset", 0);
+            }
+
+            void parameter(long value) {
+                parameters[paramCount++ % 3] = value & 0xffffffffL;
+            }
+
+            void validateCommand(PcodeThread<byte[]> thread, RegisterDef register, long word) {
+                if (phase == IDLE) return;
+                throw fault("icus-tag-stub-mismatch", thread, register.address, register.size,
+                    "write", config.evidence,
+                    "a command-five write overlaps the scripted engine's handshake");
+            }
+
+            void start(long word) {
+                // The driver writes the bit length byte-swapped, then two zero words.
+                if (paramCount < 3 || parameters[(paramCount + 1) % 3] != 0 || parameters[(paramCount + 2) % 3] != 0)
+                    throw new IllegalStateException(
+                        "ICU-S tag stub did not see the driver's bit-length parameter words");
+                long bitLength = Integer.reverseBytes((int) parameters[paramCount % 3]) & 0xffffffffL;
+                blocks = (int) ((bitLength + 127) >> 7);
+                fed = 0;
+                served = 0;
+                paramCount = 0;
+                phase = FEED;
+                deadline = Math.addExact(hsbCycles, config.step_hsb_cycles);
+                setRegisterValue("ICUSSTS", 1);
+                setRegisterValue("ICUSSTS2", 0);
+                setRegisterValue("ICUSREG10", 0);
+                event("start", word);
+            }
+
+            void validateAck(PcodeThread<byte[]> thread, RegisterDef register, long value) {
+                if (phase == IDLE) return;
+                long expected = phase == FEED ? 1 : phase == DRAIN ? 2 : 3;
+                if (value != expected)
+                    throw fault("icus-tag-stub-mismatch", thread, register.address, register.size,
+                        "write", config.evidence, "the scripted engine expects control word " + expected);
+            }
+
+            void step() {
+                switch (phase) {
+                    case FEED -> {
+                        setRegisterValue("ICUSSTS2", 1);
+                        request(292);
+                        event("feed", 0);
+                    }
+                    case DRAIN -> {
+                        served = 0;
+                        setRegisterValue("ICUSSTS2", 2);
+                        request(292);
+                        event("drain", 0);
+                    }
+                    case COMPLETE -> {
+                        // Not BUSY, completion bit set: the service poll's completion branch.
+                        setRegisterValue("ICUSSTS", 0);
+                        setRegisterValue("ICUSSTS2", 2);
+                        setRegisterValue("ICUSREG10", 0);
+                        request(293);
+                        event("complete-pending", 0);
+                    }
+                    default -> throw new IllegalStateException("scripted MAC engine deadline while idle");
+                }
+                deadline = Long.MAX_VALUE;
+            }
+
+            void acknowledge(long value) {
+                switch (phase) {
+                    case FEED -> {
+                        withdraw(292);
+                        fed++;
+                        if (fed == blocks) phase = DRAIN;
+                        deadline = Math.addExact(hsbCycles, config.step_hsb_cycles);
+                        event("feed-ack", 0);
+                    }
+                    case DRAIN -> {
+                        withdraw(292);
+                        phase = COMPLETE;
+                        deadline = Math.addExact(hsbCycles, config.step_hsb_cycles);
+                        event("drain-ack", 0);
+                    }
+                    case COMPLETE -> {
+                        withdraw(293);
+                        phase = IDLE;
+                        setRegisterValue("ICUSSTS2", 0);
+                        event("complete", 0);
+                    }
+                    default -> setRegisterValue("ICUSSTS2", 0);
+                }
+            }
+
+            void readOutput() {
+                // The drain callback acknowledges before it reads its four words.
+                if (served < 4 && (phase == DRAIN || phase == COMPLETE))
+                    setRegisterValue("ICUSOUT", config.outputWords[served++]);
+            }
+
+            void abort() {
+                if (phase == IDLE) return;
+                withdraw(292);
+                withdraw(293);
+                phase = IDLE;
+                deadline = Long.MAX_VALUE;
+                // The stock abort poll waits for not BUSY with the completion bit.
+                setRegisterValue("ICUSSTS", 0);
+                setRegisterValue("ICUSSTS2", 2);
+                event("abort", 0);
+            }
+
+            void request(int channel) {
+                RegisterDef eic = interruptRegisters.get(channel);
+                long control = registerValue(eic);
+                setRegisterValue(eic.nameBinding, control | 0x1000L);
+                trace.deviceEvents.addInterruptRequest(channel, trace.instructions, eic.reset == null, control);
+            }
+
+            void withdraw(int channel) {
+                RegisterDef eic = interruptRegisters.get(channel);
+                setRegisterValue(eic.nameBinding, registerValue(eic) & ~0x1000L);
+            }
+        }
+
         void handleIcusWrite(PcodeThread<byte[]> thread, RegisterDef register, long word) {
             if (icusStartupStub != null && icusStartupStub.handles(word)) {
                 icusStartupStub.start();
@@ -10373,7 +10572,15 @@ public class RunP1MEMachine extends GhidraScript {
             // Command7 and abort admission preserve every explicit hardware
             // input. BUSY, STS2, errors and output are supplied by the scenario;
             // a command write cannot create a completion or clear a reply.
-            if ((word & 0xffff) == 7 || word == 0x3f) return;
+            if ((word & 0xffff) == 7) return;
+            if (word == 0x3f) {
+                if (icusTagStub != null) icusTagStub.abort();
+                return;
+            }
+            if (icusTagStub != null) {
+                icusTagStub.start(word);
+                return;
+            }
             RegisterDef status = requiredRegister(register.name, "status", register.status_register);
             RegisterDef secondary = requiredRegister(
                 register.name, "secondary-status", register.secondary_status_register);
@@ -11195,6 +11402,7 @@ public class RunP1MEMachine extends GhidraScript {
                 case ICUS_COMMAND: handleIcusWrite(thread, register, value); break;
                 case ICUS_CONTROL:
                     if (icusStartupStub != null) icusStartupStub.acknowledge();
+                    if (icusTagStub != null) icusTagStub.acknowledge(value);
                     break;
                 default: throw new IllegalStateException(
                     "unknown machine-model trigger: " + register.trigger);
@@ -11231,6 +11439,8 @@ public class RunP1MEMachine extends GhidraScript {
                 RegisterDef target = region == null ? register : register(address, size);
                 if (target != null) {
                     registerWriteEvent(thread, target, word);
+                    if (icusTagStub != null && "ICUSDAT".equals(target.name))
+                        icusTagStub.parameter(word);
                     if (target.completesBusWrite) handleRegisterWrite(thread, target, address, size, word);
                 }
             }
@@ -11291,6 +11501,7 @@ public class RunP1MEMachine extends GhidraScript {
             tsg.reset();
             rsent.reset();
             if (icusStartupStub != null) icusStartupStub.reset();
+            if (icusTagStub != null) icusTagStub.reset();
             declaredTsgRegisters.clear();
         }
 
@@ -12715,6 +12926,8 @@ public class RunP1MEMachine extends GhidraScript {
             "input_derived_table_indices", scenario.input_derived_table_indices);
         if (scenario.icus_startup_stub != null)
             resolvedContract.add("icus_startup_stub", GSON.toJsonTree(scenario.icus_startup_stub));
+        if (scenario.icus_tag_stub != null)
+            resolvedContract.add("icus_tag_stub", GSON.toJsonTree(scenario.icus_tag_stub));
         if (scenario.dma_master_rewrite_assumption != null)
             resolvedContract.addProperty("dma_master_rewrite_assumption", scenario.dma_master_rewrite_assumption);
         report.add("resolved_run_contract", resolvedContract);
@@ -13447,6 +13660,7 @@ public class RunP1MEMachine extends GhidraScript {
         var registerRows = new RegisterRows();
         Map<String, MachineCheckpoint> checkpoints = new LinkedHashMap<>();
         JsonArray checkpointRows = new JsonArray();
+        JsonArray enterRows = new JsonArray();
         JsonArray trialRows = new JsonArray();
         long segmentStarted = System.nanoTime();
         long pendingRestoreNanoseconds = 0;
@@ -13612,6 +13826,33 @@ public class RunP1MEMachine extends GhidraScript {
                     segmentStarted = finished;
                     break;
                 }
+                case "enter": {
+                    if (checkpoints.isEmpty())
+                        throw new IllegalArgumentException("enter requires a prior checkpoint");
+                    if (thread.getFrame() != null) thread.dropInstruction();
+                    long address = parseUnsigned(step.address);
+                    for (MemoryInit init : step.memory) {
+                        if (init.hex == null)
+                            throw new IllegalArgumentException("enter memory requires hex");
+                        ExternalEvent input = new ExternalEvent();
+                        input.kind = "memory-write";
+                        input.address = init.address;
+                        input.data_hex = init.hex;
+                        input.evidence = init.evidence;
+                        model.externalMemoryWrite(input);
+                    }
+                    for (Map.Entry<String, String> row : step.registers.entrySet())
+                        model.processorRegister(thread, row.getKey(), parseUnsigned(row.getValue()));
+                    if (step.registers.containsKey("sp"))
+                        model.entrySp = parseUnsigned(step.registers.get("sp"));
+                    thread.overrideCounter(language.getDefaultSpace().getAddress(address));
+                    thread.overrideContextWithDefault();
+                    JsonObject row = new JsonObject();
+                    row.addProperty("address", hex32(address));
+                    row.addProperty("instruction", model.trace.instructions);
+                    enterRows.add(row);
+                    break;
+                }
                 default:
                     throw new IllegalArgumentException("unsupported scenario step " + step.kind);
             }
@@ -13622,6 +13863,7 @@ public class RunP1MEMachine extends GhidraScript {
 
         JsonObject report = new JsonObject();
         report.add("checkpoints", checkpointRows);
+        report.add("entries", enterRows);
         report.add("trials", trialRows);
         report.addProperty("all_trials_passed", allPassed);
         report.add("uncaptured_components", new JsonArray());
@@ -13665,6 +13907,8 @@ public class RunP1MEMachine extends GhidraScript {
             trace.deferInstructionRecording();
         if (scenario.icus_startup_stub != null)
             model.icusStartupStub = model.new IcusStartupStub(scenario.icus_startup_stub);
+        model.icusTagStub = scenario.icus_tag_stub == null ? null
+            : model.new IcusTagStub(scenario.icus_tag_stub);
         model.dma.masterRewriteAssumption = scenario.dma_master_rewrite_assumption;
         model.resetReplay = scenario.reset_replay;
             if (model.resetReplay != null)
@@ -13798,7 +14042,7 @@ public class RunP1MEMachine extends GhidraScript {
             "stop_addresses", "registers", "memory", "pre_reset_memory", "artifacts", "checks",
             "expected_fault", "expected_termination", "reset", "events", "peripheral_file",
             "bounded_entries", "bounded_edges", "hsb_cycles_per_instruction", "dataflash_cells",
-            "icus_startup_stub", "dma_master_rewrite_assumption", "source", "steps",
+            "icus_startup_stub", "icus_tag_stub", "dma_master_rewrite_assumption", "source", "steps",
             "compare_operands", "input_derived_table_indices", "reset_replay",
             "event_socket", "snapshot_outputs", "engine", "instruction_trace_start_step",
             "capture_rows", "capture_event_kinds"),
@@ -13883,6 +14127,12 @@ public class RunP1MEMachine extends GhidraScript {
                     }
                     break;
                 }
+                case "enter": {
+                    requireKeys(step, Set.of("kind", "address", "registers", "memory"), "enter step");
+                    if (!step.has("address"))
+                        throw new IllegalArgumentException("enter step requires address");
+                    break;
+                }
                 default:
                     throw new IllegalArgumentException("unsupported scenario step: " + kind);
             }
@@ -13901,6 +14151,10 @@ public class RunP1MEMachine extends GhidraScript {
                 requireKeys(response.getAsJsonObject(),
                     Set.of("command", "error_bits", "completion_hsb_cycles"), "ICU-S startup response");
         }
+        JsonElement tag = scenarioJson.get("icus_tag_stub");
+        if (tag != null && !tag.isJsonNull())
+            requireKeys(tag.getAsJsonObject(), Set.of("evidence", "step_hsb_cycles", "output_hex"),
+                "ICU-S tag stub");
         JsonElement rewrite = scenarioJson.get("dma_master_rewrite_assumption");
         if (rewrite != null && !rewrite.isJsonNull()
                 && (!rewrite.isJsonPrimitive() || !rewrite.getAsJsonPrimitive().isString()

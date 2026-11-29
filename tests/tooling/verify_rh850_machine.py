@@ -1015,6 +1015,28 @@ def check_event_schema_rejections(output_root: Path) -> None:
             ("output-payload", {"output_words": [0, 0, 0, 0]}),
         )
     )
+    tag_stub = {
+        "evidence": "Scripted command-five engine; MAC bytes are test data",
+        "step_hsb_cycles": 2_000,
+        "output_hex": "00" * 16,
+    }
+    invalid_scenarios.extend(
+        (f"icus-tag-{name}", {"icus_tag_stub": value})
+        for name, value in (
+            ("not-object", []),
+            ("missing-evidence", {key: value for key, value in tag_stub.items() if key != "evidence"}),
+            ("empty-evidence", {**tag_stub, "evidence": " "}),
+            ("string-step", {**tag_stub, "step_hsb_cycles": "2000"}),
+            ("zero-step", {**tag_stub, "step_hsb_cycles": 0}),
+            ("negative-step", {**tag_stub, "step_hsb_cycles": -1}),
+            ("bool-step", {**tag_stub, "step_hsb_cycles": True}),
+            ("step-overflow", {**tag_stub, "step_hsb_cycles": 1 << 63}),
+            ("numeric-output", {**tag_stub, "output_hex": 0}),
+            ("short-output", {**tag_stub, "output_hex": "00" * 15}),
+            ("nonhex-output", {**tag_stub, "output_hex": "zz" * 16}),
+            ("output-words", {**tag_stub, "output_words": [0, 0, 0, 0]}),
+        )
+    )
     invalid_scenarios.extend(
         (f"dma-master-rewrite-{name}", {"dma_master_rewrite_assumption": value})
         for name, value in (("boolean", True), ("object", {}), ("empty", ""), ("blank", "  "))

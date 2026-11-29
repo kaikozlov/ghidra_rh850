@@ -3,9 +3,9 @@
  *
  * The staging shell writes one machine-resolved runtime config from active
  * CodeFlash. This resident walks the stock startup and foreground schedules
- * recovered from those machine roles. It services pending private-ring
- * records from the idle foreground poll, with the end-of-tick helper call
- * retained as the fallback.
+ * recovered from those machine roles. It services pending private-ring records,
+ * and transactions the helper held while the flash was busy, from the idle
+ * foreground poll, with the end-of-tick helper call retained as the fallback.
  *
  * tss3_request_signer_resident.S keeps only the architectural entry stub: it
  * installs the application CPU context before any compiled prologue or stack
@@ -92,11 +92,13 @@ tick_wait:
         __asm__ volatile("" ::: "memory");
 
         if ((*tick_flag & tick_mask) == 0) {
-            /* Service a pending private-ring record immediately. The second
+            /* Service a pending private-ring record, or a transaction the
+             * helper held while the flash was busy, immediately. The second
              * flag check closes the set-while-loading race. The post-foreground
              * call below remains the fallback after foreground work. Neither
              * entry path bounds the helper's complete drain duration. */
-            if (*config->ring_producer != config->state_base->cursor
+            if ((*config->ring_producer != config->state_base->cursor
+                 || config->state_base->pending)
                 && (*tick_flag & tick_mask) == 0) {
                 helper_entry();
             }

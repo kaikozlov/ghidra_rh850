@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +17,13 @@ from tools.targets.tss3.builders.build_tss3_request_signer import (
     RESOLVER_OUTPUT_BASE,
     STAGING_BASE,
 )
+from tsk.common.rh850_build import compile_asm, nm_symbol
 from tsk.ram_runtime.tss3_request_signer import SAFE_APPLICATION, build_request
-from tsk.ram_runtime.tss3_request_signer_contract import HELPER_TRANSIT_BASE
+from tsk.ram_runtime.tss3_request_signer_contract import (
+    HELPER_TRANSIT_BASE,
+    LOOP_CALL_NAMES,
+    RESIDENT_BASE,
+)
 
 SCHEMA = "rh850-p1me-machine-scenario-v2"
 REPORT_SCHEMA = "tss3-request-signer-machine-verification-v1"
@@ -30,6 +36,15 @@ INPUT_BLOCK = 0xFEBE0200
 OUTPUT_BLOCK = 0xFEBE0300
 DESCRIPTOR = 0xFEF01080
 PAYLOAD = 0xFEF01100
+
+# Resident scenarios: a LocalRAM stand-in for the stock foreground callees,
+# its per-slot call counters, the request count it sees during a tick, and the
+# stock profile-gate byte.
+TICK_CALL_GADGET_BASE = 0xFEBE0500
+TICK_CALL_COUNTERS = 0xFEBE0400
+TICK_DISPATCH_REQUEST_COUNT = 0xFEBE0440
+PROFILE_GATE_BYTE = 0xFEBE0430
+LOOP_DISPATCH_RECORD = 1
 
 RSCFD_TX_ENTRY = {
     "role": "exact-rscfd-classic-tx",
@@ -297,18 +312,11 @@ def _ring_scenario(contract: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _receive_scenario(contract: dict[str, Any]) -> dict[str, Any]:
-    execution = contract["execution"]
-    request = contract["request"]
+def _stock_receive_rows(contract: dict[str, Any]) -> list[dict[str, Any]]:
+    """Inputs of the stock request-receive path: dump-resolved state gates,
+    the level IRQ187 vector control, the masked TAUJ0 channel-3 tick source,
+    and the RSCFD receive FIFO, over a zero LocalRAM baseline."""
     receive = contract["receive"]
-    payload = bytes.fromhex("0001020304050607")
-    header = request["request_record_header"]
-    record = (
-        header.to_bytes(4, "little")
-        + ((~header) & 0xFFFFFFFF).to_bytes(4, "little")
-        + request["request_id"].to_bytes(4, "little")
-        + payload
-    )
     gate_rows = [
         {
             "address": _hx(row["address"]),
@@ -317,8 +325,7 @@ def _receive_scenario(contract: dict[str, Any]) -> dict[str, Any]:
         }
         for name, row in receive["state_gates"].items()
     ]
-    stop = receive["stop_before"]
-    memory = [
+    return [
         {
             "address": _hx(LOCAL_RAM),
             "size": LOCAL_RAM_SIZE,
@@ -339,7 +346,7 @@ def _receive_scenario(contract: dict[str, Any]) -> dict[str, Any]:
         {
             "address": "0xFFFFB110",
             "hex": "cf00",
-            "evidence": "foreground TAUJ0 channel-3 interrupt starts masked and pending",
+            "evidence": "masked TAUJ0 channel-3 request; the foreground polls its request flag",
         },
         {"address": "0xFFE50090", "hex": "0000", "evidence": "TAUJ0 undivided CK0"},
         {
@@ -384,6 +391,21 @@ def _receive_scenario(contract: dict[str, Any]) -> dict[str, Any]:
             "evidence": "common FIFO 5 receive configuration",
         },
     ]
+
+
+def _receive_scenario(contract: dict[str, Any]) -> dict[str, Any]:
+    execution = contract["execution"]
+    request = contract["request"]
+    receive = contract["receive"]
+    payload = bytes.fromhex("0001020304050607")
+    header = request["request_record_header"]
+    record = (
+        header.to_bytes(4, "little")
+        + ((~header) & 0xFFFFFFFF).to_bytes(4, "little")
+        + request["request_id"].to_bytes(4, "little")
+        + payload
+    )
+    stop = receive["stop_before"]
     return _scenario(
         name="tss3-dynamic-request-receive-to-foreground",
         entry=_resolved("tss3-foreground-timer-poll", execution["foreground"]),
@@ -391,7 +413,7 @@ def _receive_scenario(contract: dict[str, Any]) -> dict[str, Any]:
         max_instructions=50000,
         stop=stop,
         registers={"RBASE": 0, "INTBP": receive["intbp"], "CTPC": 0, "CTPSW": 0},
-        memory=memory,
+        memory=_stock_receive_rows(contract),
         events=[
             {
                 "kind": "clock",
@@ -690,6 +712,100 @@ def _lower_can_completion_scenario(contract: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _command_five_rows(
+    contract: dict[str, Any], *, nvm_granted: bool = True,
+) -> list[dict[str, Any]]:
+    """Signer state beyond the ring: authenticated epoch, idle stock command
+    router and ICU-S engine, NVM suspension state, and the online lower CAN
+    controller."""
+    signer_abi = contract["signer_abi"]
+    command5_globals = signer_abi["command5_globals"]
+    online_state = (
+        signer_abi["lower_online_state_base"] + signer_abi["response_controller"] * 2
+    )
+    return [
+        {
+            "address": _hx(signer_abi["auth_trip"]),
+            "hex": "01000000",
+            "evidence": "scenario authenticated trip epoch",
+        },
+        {
+            "address": _hx(signer_abi["auth_reset"]),
+            "hex": "01000000",
+            "evidence": "scenario authenticated reset epoch",
+        },
+        {
+            "address": _hx(command5_globals - 0x34),
+            "hex": "e1",
+            "evidence": "dump-relative ICU-S idle state",
+        },
+        {
+            "address": _hx(command5_globals - 0x28),
+            "hex": "e100d2",
+            "evidence": "dump-relative command-router idle and available-lock state",
+        },
+        {
+            "address": _hx(command5_globals - 0x210),
+            "hex": "c3" if nvm_granted else "e1",
+            "evidence": (
+                "native crypto manager: NVM suspension already granted"
+                if nvm_granted else
+                "native crypto manager idle; zeroed NVM service guards defer its grant"
+            ),
+        },
+        {
+            "address": _hx(command5_globals - 0x234),
+            "hex": "d2",
+            "evidence": "dump-relative cryptographic manager available-lock state",
+        },
+        {
+            "address": "0xFFC5D00C",
+            "hex": "00000000",
+            "evidence": "ICU-S not-busy status",
+        },
+        {
+            "address": "0xFFC5D014",
+            "hex": "00000000",
+            "evidence": "ICU-S companion ready status",
+        },
+        {
+            "address": _hx(online_state),
+            "hex": "a857",
+            "evidence": "target lower CAN controller online state",
+        },
+    ]
+
+
+def command_completion_events(contract: dict[str, Any], at: int) -> list[dict[str, Any]]:
+    """Supplied ICU-S output and wrapper completion at one instruction count.
+
+    Native interrupt completion and NVM release are not executed.
+    """
+    signer_abi = contract["signer_abi"]
+    return [
+        {
+            "kind": "memory-write",
+            "after_instructions": at,
+            "evidence": (
+                "supplied output at the wrapper boundary after command-five submission; "
+                "output bytes supply scenario data"
+            ),
+            "address": _hx(contract["memory"]["scratch_base"] + 52),
+            "data_hex": "112233445566778899aabbccddeeff00",
+        },
+        {
+            "kind": "memory-write",
+            "after_instructions": at,
+            "evidence": (
+                "injected wrapper completion after command-five submission; "
+                "native interrupt completion and NVM release are not executed"
+            ),
+            "address": _hx(signer_abi["command5_globals"] + 0xC),
+            "data_hex": "10000000" + "00" * 12 + "0100",
+        },
+    ]
+
+
 def _whole_helper_scenario(
     contract: dict[str, Any], *, helper_path: Path, trampoline: int,
     command_completed: bool, nvm_granted: bool = True,
@@ -708,7 +824,6 @@ def _whole_helper_scenario(
     state_base = contract["memory"]["state_base"]
     runtime_config = contract["runtime_config"]
     command5_globals = signer_abi["command5_globals"]
-    scratch_base = contract["memory"]["scratch_base"]
 
     helper_path = helper_path.resolve()
     helper = helper_path.read_bytes()
@@ -732,7 +847,6 @@ def _whole_helper_scenario(
     )
     # Every classic eight-byte 0x777 record occupies five ring words.
     producer_index = 5 * len(request_frames)
-    online_state = signer_abi["lower_online_state_base"] + signer_abi["response_controller"] * 2
     message_address = (
         0xFFD24000
         + signer_abi["response_controller"] * 0x200
@@ -785,55 +899,7 @@ def _whole_helper_scenario(
                 "hex": ring.hex(),
                 "evidence": "four exact classic 0x777 request records",
             },
-            {
-                "address": _hx(signer_abi["auth_trip"]),
-                "hex": "01000000",
-                "evidence": "scenario authenticated trip epoch",
-            },
-            {
-                "address": _hx(signer_abi["auth_reset"]),
-                "hex": "01000000",
-                "evidence": "scenario authenticated reset epoch",
-            },
-            {
-                "address": _hx(command5_globals - 0x34),
-                "hex": "e1",
-                "evidence": "dump-relative ICU-S idle state",
-            },
-            {
-                "address": _hx(command5_globals - 0x28),
-                "hex": "e100d2",
-                "evidence": "dump-relative command-router idle and available-lock state",
-            },
-            {
-                "address": _hx(command5_globals - 0x210),
-                "hex": "c3" if nvm_granted else "e1",
-                "evidence": (
-                    "native crypto manager: NVM suspension already granted"
-                    if nvm_granted else
-                    "native crypto manager idle; zeroed NVM service guards defer its grant"
-                ),
-            },
-            {
-                "address": _hx(command5_globals - 0x234),
-                "hex": "d2",
-                "evidence": "dump-relative cryptographic manager available-lock state",
-            },
-            {
-                "address": "0xFFC5D00C",
-                "hex": "00000000",
-                "evidence": "ICU-S not-busy status",
-            },
-            {
-                "address": "0xFFC5D014",
-                "hex": "00000000",
-                "evidence": "ICU-S companion ready status",
-            },
-            {
-                "address": _hx(online_state),
-                "hex": "a857",
-                "evidence": "target lower CAN controller online state",
-            },
+            *_command_five_rows(contract, nvm_granted=nvm_granted),
         ],
         checks=[
             {
@@ -943,28 +1009,7 @@ def _whole_helper_scenario(
             "size": 4,
             "equals_hex": "01000000",
         })
-        scenario["events"] = [
-            {
-                "kind": "memory-write",
-                "after_instructions": 2000,
-                "evidence": (
-                    "supplied output at the wrapper boundary after command-five submission; "
-                    "output bytes supply scenario data"
-                ),
-                "address": _hx(scratch_base + 52),
-                "data_hex": "112233445566778899aabbccddeeff00",
-            },
-            {
-                "kind": "memory-write",
-                "after_instructions": 2000,
-                "evidence": (
-                    "injected wrapper completion after command-five submission; "
-                    "native interrupt completion and NVM release are not executed"
-                ),
-                "address": _hx(command5_globals + 0xC),
-                "data_hex": "10000000" + "00" * 12 + "0100",
-            },
-        ]
+        scenario["events"] = command_completion_events(contract, 2000)
     scenario["artifacts"] = [
         {
             "address": _hx(HELPER_TRANSIT_BASE),
@@ -1084,6 +1129,44 @@ def _producer_reload_scenario(
         "size": 2,
         "equals_hex": _le(25, 2),
     })
+    return scenario
+
+
+def _lapped_cursor_scenario(
+    contract: dict[str, Any], *, helper_path: Path, trampoline: int,
+) -> dict[str, Any]:
+    """A private cursor the producer lapped onto a record's middle skips to the producer."""
+    scenario = _whole_helper_scenario(
+        contract, helper_path=helper_path, trampoline=trampoline, command_completed=True,
+    )
+    scenario["name"] = "tss3-dynamic-whole-helper-lapped-cursor"
+    state = contract["memory"]["state_base"]
+    producer = bytes.fromhex(next(
+        row["hex"] for row in scenario["memory"]
+        if row["address"] == _hx(contract["request"]["ring_producer"])
+    ))[:2]
+    state_row = next(row for row in scenario["memory"] if row["address"] == _hx(state))
+    state_bytes = bytearray(bytes.fromhex(state_row["hex"]))
+    state_bytes[7] = 2  # a partial assembly from before the lap
+    state_bytes[32:34] = (2).to_bytes(2, "little")  # the first record's CAN ID word
+    state_row["hex"] = state_bytes.hex()
+    state_row["evidence"] = "private cursor lapped into the first record with a partial assembly"
+    scenario["events"] = []
+    scenario["checks"] = [check for check in scenario["checks"] if check["kind"] == "register"]
+    scenario["checks"].extend([
+        {"name": "lapped cursor submits no command", "kind": "event-count",
+         "operation": "icus-command", "equals": "0"},
+        {"name": "lapped cursor transmits nothing", "kind": "event-count",
+         "operation": "can-tx", "equals": "0"},
+        {"name": "helper counts no request", "kind": "memory",
+         "address": _hx(state + 8), "size": 4, "equals_hex": "00000000"},
+        {"name": "helper resyncs the private cursor to the producer", "kind": "memory",
+         "address": _hx(state + 32), "size": 2, "equals_hex": producer.hex()},
+        {"name": "helper drops the partial assembly", "kind": "memory",
+         "address": _hx(state + 7), "size": 1, "equals_hex": "00"},
+        {"name": "helper holds no transaction", "kind": "memory",
+         "address": _hx(state + 35), "size": 1, "equals_hex": "00"},
+    ])
     return scenario
 
 
@@ -1310,8 +1393,8 @@ def _stage_scenarios(
 
     The stage scans CodeFlash, writes the boot/config handoff, runs the stock
     boot calls, and copies the resident and helper. The stock boot callees and
-    the resident entry are stop addresses; the resident is covered from its
-    own entry by the GNU simulation and the helper by the scenarios below.
+    the resident entry are stop addresses; _resident_scenarios continues from
+    that entry.
     """
     staging_path = staging_path.resolve()
     artifact = {
@@ -1523,14 +1606,353 @@ def _stage_scenarios(
     return [resolver, copies, handoff_jump, stranded]
 
 
+def _tick_call_gadget(work: Path, *, request_count: int) -> dict[str, Any]:
+    """Assemble the resident scenarios' stand-ins for the stock foreground callees.
+
+    Each of the ten stock loop-call slots gets an entry that counts its calls
+    in TICK_CALL_COUNTERS[index] and returns through lp. The record-dispatch
+    slot also copies the resident's request count to
+    TICK_DISPATCH_REQUEST_COUNT. `return` is the plain return standing in for
+    the stock context initializer and startup-final call. Only r10 and r11 are
+    clobbered, as any stock callee may.
+    """
+    work.mkdir(parents=True, exist_ok=True)
+    source = work / "tick_calls.S"
+    source.write_text(
+        "/* Scenario stand-ins for the stock foreground callees. */\n"
+        "    .section .text\n"
+        + "".join(
+            f"    .global tick_call_{index}\ntick_call_{index}:\n"
+            + (
+                f"    mov 0x{request_count:08X}, r10\n"
+                "    ld.w 0[r10], r11\n"
+                f"    mov 0x{TICK_DISPATCH_REQUEST_COUNT:08X}, r10\n"
+                "    st.w r11, 0[r10]\n"
+                if index == LOOP_DISPATCH_RECORD else ""
+            )
+            + f"    mov 0x{TICK_CALL_COUNTERS + 4 * index:08X}, r10\n"
+            "    ld.w 0[r10], r11\n"
+            "    add 1, r11\n"
+            "    st.w r11, 0[r10]\n"
+            "    jmp [lp]\n"
+            for index in range(len(LOOP_CALL_NAMES))
+        )
+        + "    .global tick_call_return\ntick_call_return:\n"
+        "    jmp [lp]\n",
+        encoding="utf-8",
+    )
+    compiled = compile_asm(
+        work=work, source=source.name, stem="tick_calls",
+        vma=TICK_CALL_GADGET_BASE, symbols={}, source_in_repo=False,
+    )
+    nm = str(compiled["nm"])
+    slots = [nm_symbol(nm, f"tick_call_{index}") for index in range(len(LOOP_CALL_NAMES))]
+    entry = nm_symbol(nm, "tick_call_return")
+    if any(slot is None for slot in slots) or entry is None:
+        raise RuntimeError("tick-call stand-in symbols missing")
+    blob = work / "tick_calls.bin"
+    return {
+        "path": blob,
+        "sha256": hashlib.sha256(blob.read_bytes()).hexdigest(),
+        "slots": slots,
+        "return": entry,
+    }
+
+
+def _resident_stage(
+    contract: dict[str, Any], name: str, *, helper_path: Path, resident_path: Path,
+    tick_calls: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """Cold-start the built resident from its entry on exact CodeFlash.
+
+    Returns the scenario skeleton and its runtime config. The stock context
+    initializer and startup-final call resolve to the plain-return stand-in and
+    the startup span is empty; the GNU lifecycle run walks the real walker and
+    its exact shadow copy.
+    The ten stock foreground loop calls resolve to the counting stand-ins. The
+    stock foreground leaves the TAUJ0 channel-3 interrupt masked and polls its
+    request flag as the tick; the resident's `clr1` acknowledges it.
+    """
+    helper_path = helper_path.resolve()
+    resident_path = resident_path.resolve()
+    resident = resident_path.read_bytes()
+    helper = helper_path.read_bytes()
+    config = dict(contract["runtime_config"])
+    config.update(
+        context_init=tick_calls["return"],
+        startup_first=config["startup_after"],
+        startup_final=tick_calls["return"],
+        profile_gate=PROFILE_GATE_BYTE,
+    )
+    config.update(zip(LOOP_CALL_NAMES, tick_calls["slots"], strict=True))
+    scenario = _scenario(
+        name=name,
+        entry=_resolved("built-resident-entry", RESIDENT_BASE),
+        contract=contract,
+        max_instructions=0,
+        registers={"RBASE": 0, "INTBP": contract["receive"]["intbp"], "CTPC": 0, "CTPSW": 0},
+        memory=[
+            *_stock_receive_rows(contract),
+            *_command_five_rows(contract),
+            {
+                "address": _hx(CONFIG_BASE),
+                "hex": b"".join(
+                    int(config[field]).to_bytes(4, "little") for field in CONFIG_FIELDS
+                ).hex(),
+                "evidence": "runtime config with the scenario stand-ins for the stock callees",
+            },
+        ],
+        checks=[],
+    )
+    scenario["artifacts"] = [
+        {
+            "address": _hx(RESIDENT_BASE),
+            "path": str(resident_path),
+            "sha256": hashlib.sha256(resident).hexdigest(),
+            "executable": True,
+            "evidence": "current built resident, entered at its architectural entry",
+        },
+        {
+            "address": _hx(HELPER_TRANSIT_BASE),
+            "path": str(helper_path),
+            "sha256": hashlib.sha256(helper).hexdigest(),
+            "executable": True,
+            "evidence": "current built universal request-signer helper",
+        },
+        {
+            "address": _hx(TICK_CALL_GADGET_BASE),
+            "path": str(tick_calls["path"]),
+            "sha256": tick_calls["sha256"],
+            "executable": True,
+            "evidence": "scenario: counting stand-ins for the stock foreground callees",
+        },
+    ]
+    return scenario, config
+
+
+def _resident_scenarios(
+    contract: dict[str, Any], *, helper_path: Path, resident_path: Path,
+    tick_calls: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Drive the built resident's live loop through complete requests.
+
+    Four `0x777` frames arrive through the stock receive interrupt, command-5
+    completion is injected inside the stock wrapper's poll, and the signed
+    response must reach the lower-CAN mailbox. The idle scenario services the
+    frames from the idle poll, then takes an unpaired and a paired tick. The
+    tick scenario raises the frames two instructions after the tick request:
+    the stock ISR returns them to the ring before the resident's next poll,
+    and that poll tests the tick flag before the producer, so the end-of-tick
+    fallback call signs them; the record-dispatch stand-in records the request
+    count each tick observes. On every registered target the wrapper's poll
+    runs from about 700 to 23000 instructions after the frames arrive on the
+    idle path and from about 1900 to 24000 on the tick path; the injected
+    completion lands about 6000 instructions into either window.
+    """
+    request = contract["request"]
+    signer_abi = contract["signer_abi"]
+    state_base = contract["memory"]["state_base"]
+    message_address = (
+        0xFFD24000
+        + signer_abi["response_controller"] * 0x200
+        + signer_abi["response_resource"] * 0x20
+    )
+
+    def clock(at: int) -> dict[str, Any]:
+        return {
+            "kind": "clock",
+            "after_instructions": at,
+            "p_bus_cycles": 400000,
+            "evidence": "one TAUJ0 channel-3 underflow raises the polled tick",
+        }
+
+    def frames(sequence: int, at: Callable[[int], int]) -> list[dict[str, Any]]:
+        return [
+            {
+                "kind": "can-rx",
+                "after_instructions": at(index),
+                "fifo": contract["receive"]["fifo"],
+                "boundary": "post-filter",
+                "can_id": _hx(request["request_id"]),
+                "data_hex": frame.hex(),
+                "label": request["request_rule_label"],
+                "evidence": "dump-resolved functional request after acceptance filtering",
+            }
+            for index, frame in enumerate(build_request(SAFE_APPLICATION, sequence))
+        ]
+
+    def memory_check(name: str, address: int, size: int, expected: bytes) -> dict[str, Any]:
+        return {
+            "name": name, "kind": "memory", "address": _hx(address),
+            "size": size, "equals_hex": expected.hex(),
+        }
+
+    def signed_request(sequence: int) -> list[dict[str, Any]]:
+        """Postconditions of one request assembled, signed, and answered."""
+        header = request["request_record_header"]
+        records = b"".join(
+            header.to_bytes(4, "little")
+            + (header ^ 0xFFFFFFFF).to_bytes(4, "little")
+            + request["request_id"].to_bytes(4, "little")
+            + frame
+            for frame in build_request(SAFE_APPLICATION, sequence)
+        )
+        return [
+            memory_check(
+                "startup reclaims the resident entry prefix as state",
+                state_base, 8, b"A8CL" + bytes((3, 1, sequence, 0)),
+            ),
+            memory_check(
+                "resident counts one assembled, signed, and answered request",
+                state_base + 8, 12, bytes.fromhex("01000000") * 3,
+            ),
+            memory_check(
+                "helper records wrapper success, completion, status zero, and sixteen output bytes",
+                state_base + 20, 4, bytes.fromhex("00010010"),
+            ),
+            memory_check(
+                "first authenticated epoch starts at message one with the private cursor at twenty words",
+                state_base + 24, 12, bytes.fromhex("010000000100010114000500"),
+            ),
+            memory_check(
+                "stock receive ISR publishes four records",
+                request["ring_producer"], 2, (20).to_bytes(2, "little"),
+            ),
+            memory_check(
+                "private cursor leaves the stock consumer cursor at zero",
+                request["ring_producer"] + 2, 2, bytes(2),
+            ),
+            memory_check(
+                "stock receive ISR preserves request identity and bytes",
+                request["ring_base"], len(records), records,
+            ),
+            {
+                "name": "four hardware request frames are accepted",
+                "kind": "event-count", "operation": "can-rx", "equals": "4",
+            },
+            {
+                "name": "native ISR drains the hardware FIFO",
+                "kind": "event-count", "operation": "can-rx-pop", "equals": "4",
+            },
+            {
+                "name": "native engine submits command five with selector four",
+                "kind": "event-count", "operation": "icus-command", "equals": "1",
+            },
+            {
+                "name": "one modeled CAN response is transmitted",
+                "kind": "event-count", "operation": "can-tx", "equals": "1",
+            },
+            memory_check(
+                "lower CAN writer routes the response CAN identifier",
+                message_address, 4, request["response_id"].to_bytes(4, "little"),
+            ),
+            memory_check(
+                "response carries magic, sequence, success, complement, and the supplied CMAC prefix",
+                message_address + 0xC, 8,
+                bytes((0xC9, sequence, 0, sequence ^ 0xFF, 0x51, 0x12, 0x23, 0x34)),
+            ),
+            memory_check(
+                "response leaves its software confirmation handle for native Tx completion",
+                signer_abi["response_confirmation_slot"], 2, (0x00F0).to_bytes(2, "little"),
+            ),
+            {
+                "name": "foreground acknowledges the timer request",
+                "kind": "memory", "address": "0xFFFFB110", "size": 2, "equals_hex": "cf00",
+            },
+            {
+                "name": "resident returns to its poll with the entry stack",
+                "kind": "register", "register": "sp", "equals": _hx(STACK),
+            },
+            {
+                "name": "every interrupt has returned",
+                "kind": "register", "register": "ISPR", "equals": "0",
+            },
+        ]
+
+    def ticks(
+        config: dict[str, int], count: int, profile_calls: int,
+        request_count: int, gate: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Postconditions of the resident's tick branch after `count` ticks."""
+        calls = (profile_calls, *([count] * 8), profile_calls)
+        checks = [
+            memory_check(
+                "stock tick counter advances once per tick",
+                config["tick_counter"], 1, bytes((count,)),
+            ),
+            memory_check(
+                "every tick replays the eight unconditional stock calls; the profile pair only while the gate is 0x5A",
+                TICK_CALL_COUNTERS, 40,
+                b"".join(call.to_bytes(4, "little") for call in calls),
+            ),
+            memory_check(
+                "record dispatch observes the request count left by the path that serviced the frames",
+                TICK_DISPATCH_REQUEST_COUNT, 4, request_count.to_bytes(4, "little"),
+            ),
+        ]
+        if gate is not None:
+            checks.append(memory_check(
+                "profile gate byte holds the scenario value", PROFILE_GATE_BYTE, 1, bytes((gate,)),
+            ))
+        return checks
+
+    def staged(name: str) -> tuple[dict[str, Any], dict[str, int]]:
+        return _resident_stage(
+            contract, name, helper_path=helper_path, resident_path=resident_path,
+            tick_calls=tick_calls,
+        )
+
+    idle, config = staged("tss3-dynamic-resident-idle-request")
+    unpaired_tick, paired_tick = 30_000, 50_000
+    idle["max_instructions"] = paired_tick + 1_000
+    idle["expected_termination"] = "instruction-budget"
+    idle["events"] = [
+        *frames(1, lambda index: 200 + 1000 * index),
+        *command_completion_events(contract, 10_000),
+        clock(unpaired_tick),
+        {
+            "kind": "memory-write",
+            "after_instructions": 45_000,
+            "address": _hx(PROFILE_GATE_BYTE),
+            "data_hex": "5a",
+            "evidence": "stock profile gate value pairs the begin and end calls",
+        },
+        clock(paired_tick),
+    ]
+    idle["checks"] = [
+        *signed_request(1),
+        *ticks(config, count=2, profile_calls=1, request_count=1, gate=0x5A),
+    ]
+
+    during_tick, config = staged("tss3-dynamic-resident-tick-request")
+    tick = 1_000
+    during_tick["max_instructions"] = tick + 13_000
+    during_tick["expected_termination"] = "instruction-budget"
+    during_tick["events"] = [
+        clock(tick),
+        *frames(2, lambda index: tick + 2),
+        *command_completion_events(contract, 9_000),
+    ]
+    during_tick["checks"] = [
+        *signed_request(2),
+        *ticks(config, count=1, profile_calls=0, request_count=0),
+    ]
+    return [idle, during_tick]
+
+
 def request_signer_machine_scenarios(
     contract: dict[str, Any], *, helper_path: Path, trampoline: int,
     staging_path: Path, staging: dict[str, Any], resident_path: Path,
+    tick_calls: dict[str, Any],
 ) -> list[dict[str, Any]]:
     return [
         *_stage_scenarios(
             contract, staging_path=staging_path, staging=staging,
             resident_path=resident_path, helper_path=helper_path,
+        ),
+        *_resident_scenarios(
+            contract, helper_path=helper_path, resident_path=resident_path,
+            tick_calls=tick_calls,
         ),
         _shadow_copy_scenario(contract),
         _freshness_scenario(contract),
@@ -1553,6 +1975,7 @@ def request_signer_machine_scenarios(
             contract, helper_path=helper_path, trampoline=trampoline,
         ),
         _producer_reload_scenario(contract, helper_path=helper_path, trampoline=trampoline),
+        _lapped_cursor_scenario(contract, helper_path=helper_path, trampoline=trampoline),
         *_icus_scenarios(contract),
     ]
 
@@ -1591,9 +2014,13 @@ def verify_request_signer_target(
     report_dir = output_dir / "reports"
     scenario_dir.mkdir(parents=True, exist_ok=True)
     trampoline = _helper_trampoline(target, contract["codeflash_sha256"])
+    tick_calls = _tick_call_gadget(
+        output_dir / "tick-calls", request_count=contract["memory"]["state_base"] + 8,
+    )
     scenarios = request_signer_machine_scenarios(
         contract, helper_path=helper_path, trampoline=trampoline,
         staging_path=staging_path, staging=staging, resident_path=resident_path,
+        tick_calls=tick_calls,
     )
     paths: list[Path] = []
     for scenario in scenarios:

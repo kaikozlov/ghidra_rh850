@@ -616,7 +616,8 @@ The generated suite derives every input from the resolved contract:
 |Domain|Dynamic source|Checked execution|
 |---|---|---|
 |Startup shadow boundary|exact startup-call target whose fixed copy is `0x10000..0x17DEF` → `FEBF7C00..FEBFF9EF`|first and final words copied; a nonzero sentinel beginning at resident base `FEBFF9F0` remains unchanged|
-|TAUJ0 setup|resolved mode initializer|native mode and prescaler stores|
+|Whole resident, idle path|the current compiled C resident artifact entered at its architectural stub, plus the same config with counting stand-ins for the ten stock foreground calls|cold start through the stock startup schedule, four hardware frames serviced from the idle poll through the stock receive interrupt, a signed `0x7A9` response in the lower-CAN mailbox, then one unpaired and one paired stock tick schedule|
+|Whole resident, tick path|the same execution with the frames raised during a tick and completion injected inside the stock wrapper's poll|the stock ISR returns the frames before the resident's next poll; the tick branch's end-of-tick fallback call signs them|
 |Freshness|resolved signer ABI|native four-bit encoder input, output, and length|
 |Request publication|resolved producer, ring base, and cursors|five-word record, cursor advance, `SYNCP`|
 |Request receive→foreground|resolved `0x777` rule/label, state gates, foreground, INTBP vector, and post-drain stop|TAUJ underflow, FIFO5, IRQ187 entry/`EIRET`, exact ring record, foreground consumption|
@@ -626,6 +627,7 @@ The generated suite derives every input from the resolved contract:
 |Whole request-signer timeout|current compiled C helper artifact plus the dump-resolved runtime config, four exact software-ring records, freshness/command-five state, and lower response route|the helper consumes all four fragments, reaches the exact synchronous command-five path, packs status 2 after the bounded poll expires, and transmits the complete private `0x7A9` error response through the selected target wrapper|
 |Whole request-signer completion|the same execution plus scheduled writes of supplied ICU-S output/completion state after exact submission|the exact wrapper observes completion, the helper validates done/status/length, increments its success counter, packs status 0 plus the supplied CMAC prefix, and transmits the complete response|
 |Producer reload during signing|completion scenario plus an unrelated ring record published while command 5 is waiting|the helper reloads the producer after its response and consumes the arriving record before returning; whole-helper scenarios also check stack/application/callee-saved register preservation|
+|Lapped private cursor|success scenario with the private cursor inside the first record and a partial assembly|the helper submits nothing, moves the cursor to the producer, drops the partial assembly, and returns|
 |ICU-S submit|structural command-five role plus dump-relative engine globals|validated command submission and in-flight state|
 |ICU-S input callback|structural callback role plus dump-relative input state|four input words and acknowledgement|
 |ICU-S output callback|structural callback role plus dump-relative output state|four supplied output words, cursor advance, and acknowledgement|
@@ -1018,6 +1020,35 @@ Retained regressions also exercise both diagnostic failure paths, the original
 2500-iteration poll timeout, finite-script exhaustion, reset cancellation, and
 the unchanged strict-mode rejection. No independent hardware trace of these
 diagnostic responses was found in the supplied observations.
+
+### Scripted command-five engine
+
+`icus_tag_stub` is an optional scenario member that answers the recovered
+command-five MAC handshake. It is a scripted stand-in for the engine, not an
+ICU-S model; the sixteen output bytes are scenario data.
+
+```json
+"icus_tag_stub": {
+  "evidence": "scripted command-five engine: EIC292 requests for the feed blocks and the drain, EIC293 for completion; the MAC is test data",
+  "step_hsb_cycles": 2000,
+  "output_hex": "112233445566778899aabbccddeeff00"
+}
+```
+
+The command write takes the driver's bit-length parameter words and enters
+busy state. Each step follows the preceding hand-off by the declared HSB
+cycles. A feed step sets the first status bit and requests EIC292, once per
+128-bit block of the bit length. The drain step sets the second bit and
+requests EIC292; each `ICUSOUT` read then returns the next four output bytes
+as one little-endian word. The completion step clears busy, keeps the second
+bit, and requests EIC293. The driver's `ICUSCTL` acknowledgements 1, 2, and 3
+advance feed, drain, and completion and withdraw the request. An abort during
+a handshake cancels it with the completion bit set so the stock abort poll
+finishes. Both stock vectors call the same service poll, so the channel
+assignment is the stub's choice. A reset returns the stub to idle. A
+command-five write during a handshake, or an acknowledgement out of step,
+faults with `icus-tag-stub-mismatch`. Reports record `icus-tag-stub-*`
+events with HSB and instruction coordinates.
 
 ### DMA master rewrite assumption
 

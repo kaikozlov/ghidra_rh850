@@ -2,8 +2,9 @@
 #define TSS3_REQUEST_SIGNER_CORE_H
 
 /*
- * Pure CPU/memory logic shared by the live TSS3 request signer and the
- * RH850 instruction-simulator fixture.
+ * Pure CPU/memory logic shared by the live TSS3 request signer, its RH850
+ * simulator fixture, and the P1M-E machine scenarios that run the compiled
+ * helper.
  *
  * These helpers deliberately contain no MMIO, GP-relative hardware state
  * reads, stock-function calls, or CAN transmit. They operate only on

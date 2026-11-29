@@ -24,7 +24,7 @@ typedef struct {
     uint8_t freshness_initialized;
     uint16_t cursor;
     uint8_t fv4;
-    uint8_t reserved;
+    uint8_t pending; /* assembled transaction held until FSTATR.FRDY */
 } SignerState;
 
 /* The stock freshness encoder consumes the first 12 bytes. */
@@ -76,9 +76,10 @@ typedef struct {
     uint8_t tail[14];
 } SignerCommandGlobals;
 
-/* Stock foreground tick: the OS flag byte is firmware-resolved, its bit is
- * this one. Stock gates the paired profile begin/end calls on one byte
- * equaling 0x5A and replays the ten calls below in order every tick. */
+/* Stock foreground tick: TAUJ0 channel 3 underflow sets this bit of the
+ * firmware-resolved OS flag byte. Stock gates the paired profile begin/end
+ * calls on one byte equaling 0x5A and replays the ten calls below in order
+ * every tick. */
 #define TICK_FLAG_BIT 4
 #define PROFILE_GATE_VALUE 0x5Au
 enum loop_call_site {

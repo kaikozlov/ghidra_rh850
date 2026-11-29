@@ -780,6 +780,11 @@ probe. An uninitialized submodule never inherits the parent repository's identit
 # signer build, metadata consumer, and host protocol
 tools/test tss3_request_signer
 
+# request signer on exact CodeFlash in the P1M-E machine: stock and staged
+# boot bases, equal device activity, a tick-end request held through the
+# tick's dataflash program and then signed, and an idle-window request
+tools/test tss3_request_signer_lifecycle
+
 # retained RH850 regressions: compiler ABI, device model, source-to-result
 # payload tests, CodeFlash simulation, and dynamically resolved signer scenarios
 # on every registered target
