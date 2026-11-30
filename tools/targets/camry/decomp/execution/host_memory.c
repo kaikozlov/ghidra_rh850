@@ -43,13 +43,16 @@ static int camry_alias_count;
 static uint32_t camry_dcra1_words[9];
 static int camry_dcra1_seeded;
 
+/* The RSCFD models eight consecutive byte registers as one entry. */
+#define CAMRY_REGISTER_BYTES 8
+
 typedef struct {
     uint32_t address;
     uint32_t size;
     uint32_t widths;
     uint32_t access;
     uint32_t initialized;
-    uint8_t data[4];
+    uint8_t data[CAMRY_REGISTER_BYTES];
     uint32_t read_response;
     uint32_t read_response_present;
 } CamryHostRegister;
@@ -114,7 +117,7 @@ void camry_host_fault_call(void *function, const uintptr_t *args, uint32_t count
 
 void camry_host_add_register(uint32_t address, uint32_t size, uint32_t widths,
                              uint32_t access, uint32_t initialized) {
-    if (size > 4)
+    if (size > CAMRY_REGISTER_BYTES)
         abort();
     if (camry_host_register_count == camry_host_register_capacity)
         camry_host_registers = camry_host_grow(camry_host_registers,
@@ -962,6 +965,50 @@ void *camry_host_resolve(const void *pointer) {
     if (mapped != NULL)
         return mapped;
     return (void *)pointer;
+}
+
+unsigned long camry_host_span(const void *pointer, uint32_t *address, unsigned long remaining) {
+    const uintptr_t raw = (uintptr_t)pointer;
+    uintptr_t host = 0;
+    uint32_t base = 0;
+    unsigned long span = 0;
+    int index;
+    for (index = 0; index < camry_host_region_count; index += 1) {
+        host = (uintptr_t)camry_host_regions[index].data;
+        if (raw >= host && raw - host < camry_host_regions[index].size) {
+            base = camry_host_regions[index].base;
+            span = camry_host_regions[index].size - (raw - host);
+            break;
+        }
+    }
+    for (index = 0; span == 0 && index < camry_host_register_count; index += 1) {
+        host = (uintptr_t)camry_host_registers[index].data;
+        if (raw >= host && raw - host < camry_host_registers[index].size) {
+            base = camry_host_registers[index].address;
+            span = camry_host_registers[index].size - (raw - host);
+            break;
+        }
+    }
+    for (index = 0; span == 0 && index < camry_alias_count; index += 1) {
+        host = camry_aliases[index].host;
+        if (raw >= host && raw - host < CAMRY_ALIAS_STRIDE) {
+            base = camry_aliases[index].firmware;
+            span = CAMRY_ALIAS_STRIDE - (raw - host);
+            break;
+        }
+    }
+    for (index = camry_lazy_count - 1; span == 0 && index >= 0; index -= 1) {
+        host = (uintptr_t)camry_lazy_pages[index].host;
+        if (raw >= host && raw - host < CAMRY_LAZY_PAGE) {
+            base = camry_lazy_pages[index].base;
+            span = CAMRY_LAZY_PAGE - (raw - host);
+            break;
+        }
+    }
+    if (span == 0)
+        return remaining;
+    *address = base + (uint32_t)(raw - host);
+    return span < remaining ? span : remaining;
 }
 
 int camry_host_firmware(const void *pointer, uint32_t *out) {

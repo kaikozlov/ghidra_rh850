@@ -487,9 +487,7 @@ void publish_acquisition_diagnostic_snapshot(void)
 {
   uint8_t stack_record_24[36];
   uint32_t puVar1;
-  F33SerialAcquisitionMasks local_2c;
-  undefined2 uStack_28;
-  undefined2 uStack_26;
+  F33SerialAcquisitionMasks local_2c[2];
   
   puVar1 = 0xfebeb800u;
   copy_acquisition_diagnostic_samples((stack_record_24 + 14));
@@ -507,11 +505,11 @@ void publish_acquisition_diagnostic_snapshot(void)
   (*((undefined2 *)camry_host_ptr((uint32_t)(puVar1 + -0x5900)))) = (*((uint16_t *)(stack_record_24 + 2)));
   (*((volatile uint8_t *)camry_host_ptr((uint32_t)(puVar1 + (uint32_t)(-0x58da))))) = (*((volatile uint8_t *)camry_host_ptr((uint32_t)(puVar1 + (uint32_t)(-0x7ff6)))));
   (*((volatile uint8_t *)camry_host_ptr((uint32_t)(puVar1 + (uint32_t)(-0x58d9))))) = (*((volatile uint8_t *)camry_host_ptr((uint32_t)(puVar1 + (uint32_t)(-0x7ff5)))));
-  rotate_and_copy_serial_acquisition_masks(&local_2c);
-  (*((ushort *)camry_host_ptr((uint32_t)(puVar1 + -0x58e8)))) = local_2c.first;
-  (*((ushort *)camry_host_ptr((uint32_t)(puVar1 + -0x58e6)))) = local_2c.second;
-  (*((undefined2 *)camry_host_ptr((uint32_t)(puVar1 + -0x58de)))) = uStack_28;
-  (*((undefined2 *)camry_host_ptr((uint32_t)(puVar1 + -0x58dc)))) = uStack_26;
+  rotate_and_copy_serial_acquisition_masks(local_2c);
+  (*((ushort *)camry_host_ptr((uint32_t)(puVar1 + -0x58e8)))) = local_2c[0].first;
+  (*((ushort *)camry_host_ptr((uint32_t)(puVar1 + -0x58e6)))) = local_2c[0].second;
+  (*((undefined2 *)camry_host_ptr((uint32_t)(puVar1 + -0x58de)))) = local_2c[1].first;
+  (*((undefined2 *)camry_host_ptr((uint32_t)(puVar1 + -0x58dc)))) = local_2c[1].second;
   return;
 }
 

@@ -15126,7 +15126,7 @@ void nvm_snapshot_completion_mode_handle_and_reset_request_77ce8(void);
 void nvm_snapshot_request_handle_mode_and_option_7679e(void);
 uint nvm_snapshot_scheduler_operation(F33NvmOperation *output);
 uint nvm_stage_and_submit_program_with_optional_deferral_74c54(undefined4 param_1,uint param_2,uchar *param_3,undefined1 param_4,char param_5);
-int nvm_stage_deferred_program_request_74c20(undefined4 param_1,ushort param_2);
+int nvm_stage_deferred_program_request_74c20(undefined4 param_1,ushort param_2,uchar *param_3);
 undefined4 nvm_start_alternate_payload_check_or_read_758b0(undefined4 param_1,undefined4 param_2);
 undefined4 nvm_start_alternate_slot_payload_read_75718(void);
 undefined4 nvm_start_current_descriptor_slot_one_erase_75d2a(undefined4 param_1,int *param_2);

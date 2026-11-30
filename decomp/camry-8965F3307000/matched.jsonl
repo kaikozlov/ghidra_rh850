@@ -7024,7 +7024,7 @@
 {"addr": "0x73eda", "name": "nvm_poll_selected_service_73eda", "status": "equivalent", "form": "corpus", "signature": "void nvm_poll_selected_service_73eda(void)"}
 {"addr": "0x74114", "name": "nvm_service_application_cycle", "status": "equivalent", "form": "corpus", "signature": "void nvm_service_application_cycle(void)"}
 {"addr": "0x74158", "name": "thunk_reset_nvm_queues_preserving_scheduled_operation_72f84", "status": "equivalent", "form": "corpus", "signature": "void thunk_reset_nvm_queues_preserving_scheduled_operation_72f84(void)"}
-{"addr": "0x74c20", "name": "nvm_stage_deferred_program_request_74c20", "status": "equivalent", "form": "corpus", "signature": "int nvm_stage_deferred_program_request_74c20(undefined4 param_1,ushort param_2)"}
+{"addr": "0x74c20", "name": "nvm_stage_deferred_program_request_74c20", "status": "equivalent", "form": "corpus", "signature": "int nvm_stage_deferred_program_request_74c20(undefined4 param_1,ushort param_2,uchar *param_3)"}
 {"addr": "0x756b2", "name": "nvm_read_selected_payload_with_alternate_slot_fallback_756b2", "status": "equivalent", "form": "corpus", "signature": "uint32_t nvm_read_selected_payload_with_alternate_slot_fallback_756b2(void)"}
 {"addr": "0x75718", "name": "nvm_start_alternate_slot_payload_read_75718", "status": "equivalent", "form": "corpus", "signature": "undefined4 nvm_start_alternate_slot_payload_read_75718(void)"}
 {"addr": "0x75818", "name": "nvm_check_or_read_selected_payload_with_alternate_fallback_75818", "status": "equivalent", "form": "corpus", "signature": "uint32_t nvm_check_or_read_selected_payload_with_alternate_fallback_75818(undefined4 param_1,undefined4 param_2)"}

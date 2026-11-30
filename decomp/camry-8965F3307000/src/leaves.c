@@ -179,6 +179,7 @@ uint32_t force_unconfirmed_terminal_monitor_healthy(
 }
 
 extern const unsigned char nvm_descriptors[];
+extern const unsigned int nvm_descriptors_size;
 extern const unsigned char nvm_family0_request_cell_count;
 extern const unsigned char nvm_family1_request_cell_count;
 
@@ -263,16 +264,34 @@ static uint32_t read_u32(const unsigned char *address) {
         | ((uint32_t)address[3] << 24);
 }
 
+/* The firmware indexes the descriptor table at CodeFlash 0x27634 with the raw
+   16-bit handle. Past the last descriptor the bytes are the image's. */
+static uint16_t descriptor_u16(uint32_t offset) {
+#ifdef CAMRY_HOST
+    if (offset > nvm_descriptors_size - 2u)
+        return (uint16_t)camry_read16(0x27634u + offset);
+#endif
+    return read_u16(nvm_descriptors + offset);
+}
+
+static uint8_t descriptor_u8(uint32_t offset) {
+#ifdef CAMRY_HOST
+    if (offset >= nvm_descriptors_size)
+        return (uint8_t)camry_read8(0x27634u + offset);
+#endif
+    return nvm_descriptors[offset];
+}
+
 uint32_t nvm_payload_length(uint32_t handle) {
-    return read_u16(nvm_descriptors + (handle & 0xffffu) * 6u + 2u);
+    return descriptor_u16((handle & 0xffffu) * 6u + 2u);
 }
 
 uint32_t nvm_base_offset(uint32_t handle) {
-    return (uint32_t)read_u16(nvm_descriptors + (handle & 0xffffu) * 6u) << 6;
+    return (uint32_t)descriptor_u16((handle & 0xffffu) * 6u) << 6;
 }
 
 static uint32_t descriptor_option(uint32_t handle) {
-    return nvm_descriptors[(handle & 0xffffu) * 6u + 4u];
+    return descriptor_u8((handle & 0xffffu) * 6u + 4u);
 }
 
 uint32_t nvm_allocation_pages(uint32_t handle) {
@@ -355,7 +374,7 @@ void nvm_set_write_buffer(uint32_t logical_handle, uint32_t buffer) {
 }
 
 uint32_t nvm_get_storage_page(uint32_t storage_handle, uint16_t *page_out) {
-    *page_out = read_u16(nvm_descriptors + (storage_handle & 0xffffu) * 6u);
+    *page_out = descriptor_u16((storage_handle & 0xffffu) * 6u);
     return 0;
 }
 

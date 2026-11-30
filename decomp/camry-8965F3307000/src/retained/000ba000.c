@@ -721,20 +721,20 @@ uint decay_owner4_limit_request(uint coefficient)
 
 {
   uint8_t stack_record_12[18];
+  struct { ushort first; ushort second; uint word; } sample;
   uint32_t puVar1;
   uint uVar2;
-  ushort auStack_c [2];
   
   puVar1 = 0xfebeb800u;
-  auStack_c[1] = 0;
-  (*((uint32_t *)(stack_record_12 + 10))) = DAT_febebcc4;
-  auStack_c[0] = DAT_febebcc2;
+  sample.second = 0;
+  sample.word = DAT_febebcc4;
+  sample.first = DAT_febebcc2;
   if (DAT_febebcc4 >> 0x10 != (uint)DAT_febebcc2) {
-    auStack_c[0] = DAT_febebccc;
-    (*((uint32_t *)(stack_record_12 + 10))) = (uint)DAT_febebccc << 0x10;
+    sample.first = DAT_febebccc;
+    sample.word = (uint)DAT_febebccc << 0x10;
   }
   filter_unsigned_sample_accumulator
-            (auStack_c,(coefficient & 0xffff) * 0x32,stack_record_12,(stack_record_12 + 2));
+            (&sample.first,(coefficient & 0xffff) * 0x32,((uint16_t *)(stack_record_12)),((uint32_t *)(stack_record_12 + 2)));
   uVar2 = (uint)(*((uint16_t *)(stack_record_12 + 0)));
   if (uVar2 <= DAT_000af042) {
     (*((uint32_t *)(stack_record_12 + 2))) = 0;

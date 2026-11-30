@@ -971,11 +971,9 @@ undefined4 nvm_schedule_deferred_program_retry_74bf2(void)
   return 0xffff;
 }
 
-int nvm_stage_deferred_program_request_74c20(undefined4 param_1,ushort param_2)
+int nvm_stage_deferred_program_request_74c20(undefined4 param_1,ushort param_2,uchar *param_3)
 
 {
-  undefined4 extraout_r6;
-  uchar *source;
   int iVar1;
   
   DAT_febf6b24 = 0;
@@ -983,7 +981,7 @@ int nvm_stage_deferred_program_request_74c20(undefined4 param_1,ushort param_2)
   if (iVar1 == 2) {
     DAT_febf6b68 = param_1;
     DAT_febf6b6c = param_2;
-    copy_bytes_forward(((undefined *)camry_host_ptr(0xfebf6b28u)),source,(uint)param_2);
+    copy_bytes_forward(((undefined *)camry_host_ptr(0xfebf6b28u)),param_3,(uint)param_2);
   }
   return iVar1;
 }
@@ -1010,7 +1008,7 @@ uint nvm_stage_and_submit_program_with_optional_deferral_74c54(undefined4 param_
         }
         return uVar1;
       }
-      uVar1 = ((void)(((undefined *)camry_host_ptr(0xfebf6bd0u))), nvm_stage_deferred_program_request_74c20(param_1, param_2));
+      uVar1 = ((void)(((undefined *)camry_host_ptr(0xfebf6bd0u))), nvm_stage_deferred_program_request_74c20(param_1, param_2, param_3));
     }
     else {
       uVar1 = nvm_submit_program_and_set_scaled_timeout_74bbc(param_1, param_2, (int)((uint32_t)(0xfebf6bd0u)));

@@ -25,6 +25,34 @@ def cmd_status(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_symbols(args: argparse.Namespace) -> int:
+    tracked = tree.load_symbols()
+    projected = tree.load_corpus_symbols()
+    if args.write:
+        if tracked != projected:
+            rows = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in projected)
+            tree.SYMBOLS_FILE.write_text(rows, encoding="utf-8")
+        state = "rewritten" if tracked != projected else "unchanged"
+        print(f"{tree.SYMBOLS_FILE.relative_to(REPO_ROOT)}: {len(projected)} functions, {state}")
+        return 0
+    tracked_by = {row["addr"]: row for row in tracked}
+    projected_by = {row["addr"]: row for row in projected}
+    for addr, row in projected_by.items():
+        if addr not in tracked_by:
+            print(f"missing from symbols.jsonl: {addr} {row['name']}", file=sys.stderr)
+        elif tracked_by[addr] != row:
+            fields = ", ".join(f"{key} {tracked_by[addr].get(key)!r} -> {row[key]!r}" for key in row if tracked_by[addr].get(key) != row[key])
+            print(f"differs from the corpus: {addr} {row['name']}: {fields}", file=sys.stderr)
+    for addr, row in tracked_by.items():
+        if addr not in projected_by:
+            print(f"not in the corpus: {addr} {row['name']}", file=sys.stderr)
+    if tracked != projected:
+        print("symbols.jsonl is not the decompiler corpus projection; run tools/toyota decomp symbols --write", file=sys.stderr)
+        return 1
+    print(f"symbols.jsonl projects the corpus: {len(tracked)} functions")
+    return 0
+
+
 def cmd_oracle(_args: argparse.Namespace) -> int:
     from .oracle import run_oracles
 
@@ -82,5 +110,8 @@ def main(argv: list[str] | None = None) -> int:
     lift = sub.add_parser("lift", help="report, emit, or oracle-check instruction lifts")
     lift.add_argument("operation", choices=("report", "emit", "check"))
     lift.set_defaults(func=cmd_lift)
+    symbols = sub.add_parser("symbols", help="check symbols.jsonl against the decompiler corpus")
+    symbols.add_argument("--write", action="store_true", help="regenerate symbols.jsonl from the corpus")
+    symbols.set_defaults(func=cmd_symbols)
     args = parser.parse_args(argv)
     return args.func(args)

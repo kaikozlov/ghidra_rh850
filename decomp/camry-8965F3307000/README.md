@@ -10,6 +10,7 @@ Toyota dispatcher.
 ```bash
 tools/toyota decomp --help
 tools/toyota decomp status
+tools/toyota decomp symbols
 tools/toyota decomp source memcpy_forward
 tools/toyota decomp source 0x79044
 tools/toyota decomp corpus
@@ -20,7 +21,9 @@ tools/test camry_decomp
 ```
 
 `status` validates the registered image hash, size, and non-overlapping symbol
-ranges. `equivalent` means agreement with the retained scenarios.
+ranges. `equivalent` means agreement with the retained scenarios. `symbols`
+checks `symbols.jsonl` against the decompiler corpus; `symbols --write`
+regenerates it after a corpus rebuild.
 
 `source QUERY [...]` prints the canonical symbol, repository-relative path,
 and reconstructed body for each query in order. Use an exact name, entry
@@ -42,7 +45,7 @@ calibration identity.
 
 | Path | Owner |
 |---|---|
-| `symbols.jsonl` | Canonical function names, addresses, ranges, and signatures; shared with Ghidra seeds and pseudocode lookup |
+| `symbols.jsonl` | Function names, addresses, ranges, and signatures projected from the decompiler corpus; shared with Ghidra seeds and pseudocode lookup |
 | `data.jsonl`, `struct_layouts.json` | Curated named data and recovered type layouts |
 | `oracles.jsonl` | Retained original-byte machine scenarios |
 | `matched.jsonl` | Pipeline-maintained verification status and native ABI/form selection |

@@ -293,7 +293,11 @@ def _corpus_functions() -> list[dict]:
     metadata = resolve_target(tree.TARGET)[1]
     _meta, functions = load_corpus(REPO_ROOT / metadata["decompiler_corpus"])
     names = {int(row["addr"], 16): row["name"] for row in tree.load_symbols()}
-    return [{**row, "name": names[int(row["entry_addr"], 16)]} for row in functions]
+    try:
+        return [{**row, "name": names[int(row["entry_addr"], 16)]} for row in functions]
+    except KeyError as exc:
+        symbols = tree.SYMBOLS_FILE.relative_to(REPO_ROOT)
+        raise SystemExit(f"{symbols} lacks corpus entry {int(exc.args[0]):#x}; run tools/toyota decomp symbols --write") from exc
 
 
 def _function_entries() -> dict[str, int]:

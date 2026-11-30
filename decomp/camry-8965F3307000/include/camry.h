@@ -22,6 +22,10 @@ uint32_t camry_host_addr(const void *pointer);
 /* A pointer whose bits are a firmware address is the host window of that
  * address. A real host pointer is returned unchanged. */
 void *camry_host_resolve(const void *pointer);
+/* Bytes a bulk access through `pointer` may touch before the host window
+ * holding it ends, capped at `remaining`. `address` takes the pointer's
+ * firmware address. A pointer outside every window gets `remaining`. */
+unsigned long camry_host_span(const void *pointer, uint32_t *address, unsigned long remaining);
 /* A self-branch halt returns. Callers stop only when propagation is on. */
 extern int camry_halt_propagate;
 extern int camry_halted;

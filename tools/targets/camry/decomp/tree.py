@@ -32,8 +32,29 @@ def _load_jsonl(path: Path) -> list[dict]:
     return rows
 
 
+SYMBOLS_FILE = ROOT / "symbols.jsonl"
+
+
 def load_symbols() -> list[dict]:
-    return _load_jsonl(ROOT / "symbols.jsonl")
+    return _load_jsonl(SYMBOLS_FILE)
+
+
+def load_corpus_symbols() -> list[dict]:
+    """The symbol rows the target's decompiler corpus projects to."""
+    from tools.project.pseudo import load_corpus
+
+    metadata = resolve_target(TARGET)[1]
+    _metadata, functions = load_corpus(REPO_ROOT / metadata["decompiler_corpus"])
+    return [
+        {
+            "addr": hex(int(row["entry_addr"], 16)),
+            "ranges": [[int(span["min"], 16), int(span["max"], 16)] for span in row["body_ranges"]],
+            "size": row["body_size"],
+            "name": row["name"],
+            "signature": row["signature"],
+        }
+        for row in functions
+    ]
 
 
 def load_matched() -> list[dict]:
