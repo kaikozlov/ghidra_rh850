@@ -44,8 +44,9 @@ while IFS= read -r path; do
   }
   SOURCES+=("$source")
 done < <(awk '/^--- a\// { print substr($0, 7) }' "$PATCH")
-# Every hunk must apply exactly to the versioned upstream source.
-(cd "$WORK/src" && patch -f -F 0 -p1 < "$PATCH" >&2)
+# Every hunk must apply exactly: git apply never fuzzes, and GNU patch -F 0
+# rejects hunks with less trailing than leading context.
+(cd "$WORK/src" && git apply -p1 < "$PATCH" >&2)
 
 CLASSPATH=$(_ghidra_p1me_installed_classpath "$GHIDRA_HOME")
 javac --release 25 -encoding UTF-8 -cp "$CLASSPATH" -d "$WORK/classes" "${SOURCES[@]}"

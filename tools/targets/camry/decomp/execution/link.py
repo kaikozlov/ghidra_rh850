@@ -1,7 +1,9 @@
 """Build converted C closures and diagnose native linkage."""
 from __future__ import annotations
 
-from tools.targets.camry.decomp.execution.build import C_FLAGS, HOST_CPU, HOST_MEM
+from tools.targets.camry.decomp.execution.build import (
+    HOST_CPU, HOST_MEM, LIBRARY_LINK_FLAGS, LIBRARY_SUFFIX, c_flags,
+)
 from pathlib import Path
 from tools.targets.camry.decomp.tree import COMMON_HEADER, ROOT
 import ctypes
@@ -41,7 +43,7 @@ def _compile(
     source = directory / "candidates.c"
     stub_path = directory / "stubs.c"
     # dlopen caches by path; a retry must not reload a previous slice.
-    descriptor, library_path = tempfile.mkstemp(prefix="liboracle-", suffix=".dylib", dir=directory)
+    descriptor, library_path = tempfile.mkstemp(prefix="liboracle-", suffix=LIBRARY_SUFFIX, dir=directory)
     os.close(descriptor)
     library = Path(library_path)
     defined = _src_definitions() | (provided or set())
@@ -71,11 +73,11 @@ def _compile(
     write_indirect_table(table, linked)
     write_gap_thunks(gaps)
     command = [
-        "cc", "-O2", *C_FLAGS,
+        "cc", "-O2", *c_flags(),
         "-I", str(header.parent),
         "-I", str(ROOT / "include"),
         "-I", str(HOST_CPU.parent),
-        "-dynamiclib", "-o", str(library),
+        *LIBRARY_LINK_FLAGS, "-o", str(library),
         str(source), str(stub_path), str(table), str(gaps), str(HOST_MEM), str(HOST_CPU),
         *[str(path) for path in _src_paths()],
     ]

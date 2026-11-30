@@ -1452,7 +1452,8 @@ def _resolve_direct_cli(
     ghidra_home = Path(cached.get("GHIDRA_HOME", ""))
     app_props = ghidra_home / "Ghidra" / "application.properties"
     iso_home = build_cache / "ghidra-home"
-    ext_dir = iso_home / "Library" / "ghidra" / "ghidra_12.2_PUBLIC" / "Extensions" / "Renesas_v850"
+    settings_root = iso_home / "Library"
+    ext_dir = settings_root / "ghidra" / "ghidra_12.2_PUBLIC" / "Extensions" / "Renesas_v850"
     build_dir = build_cache / "processor-extension-src" / "Renesas_v850"
     manifest_path = build_out / "processor_manifest.json"
     emulation_patch = build_cache / "ghidra-runtime-patches" / "EmulationSymbolsCache"
@@ -1540,11 +1541,12 @@ def _resolve_direct_cli(
         direct_env["GHIDRA_HEADLESS_MAXMEM"] = str(daemon_max_heap)
 
     modules = f"{emulation_patch}:{slab_module}"
+    # The settings root pinned by install_v850_extension.sh.
     java_opts = (
         f"{direct_env.get('GHIDRA_JAVA_OPTIONS', '')} "
         f"-Dghidra.external.modules={modules} "
         f"-Dghidra.cli.runtime.id={runtime_id} "
-        f"-Duser.home={iso_home}"
+        f"-Duser.home={iso_home} -Dapplication.settingsdir={settings_root}"
     )
     if runner_path:
         wg_cache = build_cache / "p1me-windowgraph"
@@ -1558,7 +1560,8 @@ def _resolve_direct_cli(
         direct_env.pop("P1ME_WINDOWGRAPH_RUNNER_CACHE", None)
     direct_env["GHIDRA_JAVA_OPTIONS"] = java_opts
     direct_env["GHIDRA_HEADLESS_JAVA_OPTIONS"] = (
-        f"{direct_env.get('GHIDRA_HEADLESS_JAVA_OPTIONS', '')} -Duser.home={iso_home}"
+        f"{direct_env.get('GHIDRA_HEADLESS_JAVA_OPTIONS', '')} "
+        f"-Duser.home={iso_home} -Dapplication.settingsdir={settings_root}"
     )
 
     uv_env = direct_env.get("UV_PROJECT_ENVIRONMENT", ".venv")

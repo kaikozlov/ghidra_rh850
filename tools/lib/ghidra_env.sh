@@ -47,6 +47,8 @@ _cached_env_is_current() {
   if ((_GHIDRA_ENV_CANONICAL)); then
     [[ "${GHIDRA_ISOLATED_HOME:-}" == "$BUILD_CACHE/ghidra-home" ]] || return 1
     [[ "${V850_EXT_DIR:-}" == "$BUILD_CACHE/ghidra-home/Library/ghidra/ghidra_12.2_PUBLIC/Extensions/Renesas_v850" ]] || return 1
+    # Env files without the pinned settings root predate the installer's pin.
+    [[ " $GHIDRA_JAVA_OPTIONS " == *" -Dapplication.settingsdir=$BUILD_CACHE/ghidra-home/Library "* ]] || return 1
     [[ "${V850_BUILD_DIR:-}" == "$BUILD_CACHE/processor-extension-src/Renesas_v850" ]] || return 1
     [[ "${PROCESSOR_MANIFEST:-}" == "$BUILD_OUT/processor_manifest.json" ]] || return 1
     [[ "${GHIDRA_EMULATION_PATCH:-}" == "$BUILD_CACHE/ghidra-runtime-patches/EmulationSymbolsCache" ]] || return 1

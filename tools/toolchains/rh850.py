@@ -304,6 +304,9 @@ def _image_id() -> str:
         capture=True,
     )
     if proc.returncode != 0:
+        stderr = proc.stderr.strip()
+        if "Cannot connect to the Docker daemon" in stderr or "permission denied" in stderr:
+            raise Rh850ToolError(f"Docker is not reachable by this user: {stderr.splitlines()[0]}")
         raise Rh850ToolError(
             f"Docker image {IMAGE!r} is missing; "
             "build it with `tools/rh850 toolchain build`."

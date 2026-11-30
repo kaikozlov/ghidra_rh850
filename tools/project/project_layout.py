@@ -20,6 +20,7 @@ DEFAULT_PROJECT_NAME = "rh850_p1me_mapped"
 TRANSIENT_SUFFIXES = (".lock", ".lock~")
 CHECKOUT_FILE = "checkout.dat"
 PORTABLE_CHECKOUT_FILE = "checkout.dat.snapshot"
+PROJECT_PROPERTIES = "project.prp"
 
 
 def resolved(path: Path) -> Path:
@@ -81,10 +82,7 @@ def copy_tree(source: Path, destination: Path, renames: dict[str, str]) -> None:
 
 
 def _read_checkout_xml(path: Path) -> ET.Element:
-    try:
-        root = ET.parse(path).getroot()
-    except (ET.ParseError, OSError) as error:
-        raise ValueError(f"invalid Ghidra checkout metadata {path}: {error}") from error
+    root = _read_project_xml(path, "checkout metadata")
     if root.tag != "CHECKOUT_LIST":
         raise ValueError(f"unexpected checkout metadata root in {path}: {root.tag}")
     for entry in root:
@@ -96,13 +94,20 @@ def _read_checkout_xml(path: Path) -> ET.Element:
     return root
 
 
-def _write_checkout_xml(path: Path, root: ET.Element) -> None:
+def _write_project_xml(path: Path, root: ET.Element) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tree = ET.ElementTree(root)
     ET.indent(tree, space="    ")
     tree.write(path, encoding="UTF-8", xml_declaration=True)
     with path.open("a", encoding="utf-8") as fh:
         fh.write("\n")
+
+
+def _read_project_xml(path: Path, what: str) -> ET.Element:
+    try:
+        return ET.parse(path).getroot()
+    except (ET.ParseError, OSError) as error:
+        raise ValueError(f"invalid Ghidra {what} {path}: {error}") from error
 
 
 def _portable_checkout(root: ET.Element) -> ET.Element:
@@ -140,7 +145,7 @@ def _snapshot_checkout_metadata(project_dir: Path, snapshot_dir: Path, project_n
     for source in live_rep.rglob(CHECKOUT_FILE):
         relative = source.relative_to(live_rep)
         target = packed_rep / relative.parent / PORTABLE_CHECKOUT_FILE
-        _write_checkout_xml(target, _portable_checkout(_read_checkout_xml(source)))
+        _write_project_xml(target, _portable_checkout(_read_checkout_xml(source)))
 
 
 def _restore_checkout_metadata(project_dir: Path, project_name: str) -> None:
@@ -148,8 +153,37 @@ def _restore_checkout_metadata(project_dir: Path, project_name: str) -> None:
     for portable in list(live_rep.rglob(PORTABLE_CHECKOUT_FILE)):
         root = _read_checkout_xml(portable)
         checkout = portable.with_name(CHECKOUT_FILE)
-        _write_checkout_xml(checkout, _materialized_checkout(root, project_dir, project_name))
+        _write_project_xml(checkout, _materialized_checkout(root, project_dir, project_name))
         portable.unlink()
+
+
+def _bind_project_owner(project_dir: Path, project_name: str) -> None:
+    # Ghidra refuses to open a project whose recorded owner is another user,
+    # and one with no recorded owner only as a view.
+    properties = project_dir / f"{project_name}.rep" / PROJECT_PROPERTIES
+    if not properties.is_file():
+        return
+    root = _read_project_xml(properties, "project properties")
+    owner = next((state for state in root.iter("STATE") if state.get("NAME") == "OWNER"), None)
+    if owner is None:
+        basic = root.find("BASIC_INFO")
+        if basic is None:
+            basic = ET.SubElement(root, "BASIC_INFO")
+        owner = ET.SubElement(basic, "STATE", {"NAME": "OWNER", "TYPE": "string"})
+    owner.set("VALUE", getpass.getuser())
+    _write_project_xml(properties, root)
+
+
+def _strip_project_owner(snapshot_dir: Path, project_name: str) -> None:
+    properties = snapshot_dir / f"{project_name}.rep.snapshot" / PROJECT_PROPERTIES
+    if not properties.is_file():
+        return
+    root = _read_project_xml(properties, "project properties")
+    for parent in root.iter():
+        for state in list(parent):
+            if state.tag == "STATE" and state.get("NAME") == "OWNER":
+                parent.remove(state)
+    _write_project_xml(properties, root)
 
 
 def _validate_portable_checkouts(snapshot_dir: Path, project_name: str) -> None:
@@ -197,6 +231,7 @@ def materialize(snapshot_dir: Path, project_dir: Path, project_name: str) -> Non
         },
     )
     _restore_checkout_metadata(project_dir, project_name)
+    _bind_project_owner(project_dir, project_name)
 
 
 def pack(project_dir: Path, snapshot_dir: Path, project_name: str) -> None:
@@ -216,6 +251,7 @@ def pack(project_dir: Path, snapshot_dir: Path, project_name: str) -> None:
         },
     )
     _snapshot_checkout_metadata(project_dir, snapshot_dir, project_name)
+    _strip_project_owner(snapshot_dir, project_name)
     validate_snapshot(snapshot_dir, project_name)
 
 

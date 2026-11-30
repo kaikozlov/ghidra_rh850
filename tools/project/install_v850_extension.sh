@@ -20,7 +20,10 @@ VENDOR="$ROOT/ghidra/ghidra_v850"
 BUILD_EXT="$BUILD_CACHE/processor-extension-src/Renesas_v850"
 LANG="$BUILD_EXT/data/languages"
 USER_HOME="${GHIDRA_ISOLATED_HOME:-$BUILD_CACHE/ghidra-home}"
-SETTINGS_DIR="$USER_HOME/Library/ghidra/ghidra_12.2_PUBLIC"
+# Pin the settings root with -Dapplication.settingsdir: Ghidra's default differs
+# per OS, and XDG_CONFIG_HOME overrides user.home.
+SETTINGS_ROOT="$USER_HOME/Library"
+SETTINGS_DIR="$SETTINGS_ROOT/ghidra/ghidra_12.2_PUBLIC"
 EXT_DIR="${V850_EXT_DIR:-$SETTINGS_DIR/Extensions/Renesas_v850}"
 LOG_DIR="$BUILD_LOGS/sleigh"
 MANIFEST="${PROCESSOR_MANIFEST:-$BUILD_OUT/processor_manifest.json}"
@@ -97,7 +100,7 @@ echo "Compiling vendored SLEIGH sources under $LANG"
   cd "$LANG"
   for spec in *.slaspec; do
     log="$LOG_DIR/${spec%.slaspec}.log"
-    if ! JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Duser.home=$USER_HOME" \
+    if ! JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Duser.home=$USER_HOME -Dapplication.settingsdir=$SETTINGS_ROOT" \
       "$GHIDRA_HOME/support/sleigh" "$spec" >"$log" 2>&1; then
       echo "sleigh failed for $spec; see $log" >&2
       cat "$log" >&2
@@ -196,7 +199,7 @@ if [[ "\${GHIDRA_DISABLE_EMULATION_PATCH:-0}" != "1" ]]; then
 else
   GHIDRA_P1ME_RUNTIME_ID="\$GHIDRA_P1ME_RUNTIME_ID-no-symbols"
 fi
-export GHIDRA_JAVA_OPTIONS="\${GHIDRA_JAVA_OPTIONS:-} -Dghidra.external.modules=\$_p1me_modules -Dghidra.cli.runtime.id=\$GHIDRA_P1ME_RUNTIME_ID -Duser.home=$USER_HOME"
+export GHIDRA_JAVA_OPTIONS="\${GHIDRA_JAVA_OPTIONS:-} -Dghidra.external.modules=\$_p1me_modules -Dghidra.cli.runtime.id=\$GHIDRA_P1ME_RUNTIME_ID -Duser.home=$USER_HOME -Dapplication.settingsdir=$SETTINGS_ROOT"
 unset _p1me_modules
 if [[ -n "\$GHIDRA_P1ME_WINDOWGRAPH_RUNNER" ]]; then
   export P1ME_WINDOWGRAPH_SOURCE="$PATCH_ROOT/windowgraph"
@@ -207,7 +210,7 @@ if [[ -n "\$GHIDRA_P1ME_WINDOWGRAPH_RUNNER" ]]; then
 else
   unset P1ME_WINDOWGRAPH_SOURCE P1ME_WINDOWGRAPH_RUNNER_CACHE
 fi
-export GHIDRA_HEADLESS_JAVA_OPTIONS="\${GHIDRA_HEADLESS_JAVA_OPTIONS:-} -Duser.home=$USER_HOME"
+export GHIDRA_HEADLESS_JAVA_OPTIONS="\${GHIDRA_HEADLESS_JAVA_OPTIONS:-} -Duser.home=$USER_HOME -Dapplication.settingsdir=$SETTINGS_ROOT"
 EOF
 mv -f "$ENV_TMP" "$ENV_FILE"
 trap - EXIT

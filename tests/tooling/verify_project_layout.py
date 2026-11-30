@@ -2,6 +2,7 @@
 """Behavioral tests for committed/working Ghidra project layout conversion."""
 from __future__ import annotations
 
+import getpass
 import subprocess
 import sys
 import tempfile
@@ -47,7 +48,12 @@ with tempfile.TemporaryDirectory() as td:
     (snapshot / f"{NAME}.gpr.snapshot").write_text("")
     rep = snapshot / f"{NAME}.rep.snapshot"
     rep.mkdir()
-    (rep / "project.prp").write_text("fixture")
+    (rep / "project.prp").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<FILE_INFO>\n    <BASIC_INFO>\n'
+        '        <STATE NAME="OWNER" TYPE="string" VALUE="snapshot-user" />\n'
+        '    </BASIC_INFO>\n</FILE_INFO>\n'
+    )
     (snapshot / "processor_manifest.json").write_text("{}\n")
     (snapshot / ".gitignore").write_text("*.lock\n")
 
@@ -62,6 +68,10 @@ with tempfile.TemporaryDirectory() as td:
     check("materialize restores live .rep", (working / f"{NAME}.rep").is_dir())
     check("materialize removes snapshot suffixes", not list(working.glob("*.snapshot")))
     check("materialize copies metadata", (working / "processor_manifest.json").is_file())
+    materialized_prp = (working / f"{NAME}.rep" / "project.prp").read_text()
+    bound_owner = f'NAME="OWNER" TYPE="string" VALUE="{getpass.getuser()}"'
+    check("materialize binds project owner to the current user", bound_owner in materialized_prp, materialized_prp)
+    check("materialize drops the snapshot owner", "snapshot-user" not in materialized_prp, materialized_prp)
 
     live_rep = working / f"{NAME}.rep"
     (live_rep / ".lock").write_text("transient")
@@ -96,6 +106,8 @@ with tempfile.TemporaryDirectory() as td:
     portable_text = portable_checkout.read_text() if portable_checkout.is_file() else ""
     check("pack preserves portable checkout identity", portable_checkout.is_file() and 'ID="6"' in portable_text and 'VERSION="5"' in portable_text)
     check("portable checkout strips user/path/time", all(token not in portable_text for token in ("fixture-user", "fixture-host", "/absolute/source", "123456", "USER=", "PROJECT=", "TIME=")), portable_text)
+    packed_prp = (packed_rep / "project.prp").read_text()
+    check("pack strips the project owner", "OWNER" not in packed_prp and getpass.getuser() not in packed_prp, packed_prp)
     check("pack excludes tmp files", not (packed_rep / "tmp123").exists())
 
     result = run(
@@ -117,6 +129,8 @@ with tempfile.TemporaryDirectory() as td:
     roundtrip_text = roundtrip_checkout.read_text() if roundtrip_checkout.is_file() else ""
     check("materialize restores live checkout.dat", roundtrip_checkout.is_file())
     check("materialize binds checkout to destination", f"::{roundtrip / NAME}" in roundtrip_text, roundtrip_text)
+    roundtrip_prp = (roundtrip / f"{NAME}.rep" / "project.prp").read_text()
+    check("materialize records an owner when the snapshot has none", bound_owner in roundtrip_prp, roundtrip_prp)
     check("materialize replaces source checkout identity", all(token not in roundtrip_text for token in ("fixture-user", "fixture-host", "/absolute/source", "123456")), roundtrip_text)
     check("materialize consumes portable marker", not list((roundtrip / f"{NAME}.rep").rglob("checkout.dat.snapshot")))
 

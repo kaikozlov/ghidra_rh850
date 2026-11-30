@@ -9,6 +9,7 @@ source "$ROOT/tools/lib/build_paths.sh"
 GHIDRA_HOME="$("$ROOT/tools/project/resolve_ghidra_home.sh")"
 VENDOR="$ROOT/ghidra/ghidra-findcrypt"
 USER_HOME="${GHIDRA_ISOLATED_HOME:-$BUILD_CACHE/ghidra-home}"
+# Same pinned layout as install_v850_extension.sh.
 SETTINGS_DIR="$USER_HOME/Library/ghidra/ghidra_12.2_PUBLIC"
 EXT_DIR="$SETTINGS_DIR/Extensions/GhidraFindcrypt"
 ZIP_FILES=("$VENDOR"/ghidra_12.2_PUBLIC_*_GhidraFindcrypt.zip)

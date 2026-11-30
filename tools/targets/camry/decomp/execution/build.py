@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import hashlib
 import os
 import re
@@ -22,9 +23,15 @@ INCLUDE = ROOT / "include"
 HOST_MEM = Path(__file__).with_name("host_memory.c")
 HOST_CPU = Path(__file__).with_name("host_cpu.c")
 FACI_HEADER = REPO_ROOT / "data/generated/p1me_faci.h"
+IS_DARWIN = sys.platform == "darwin"
+# Host sources assume Apple's defaults: position-independent objects, POSIX
+# declarations visible under -std=c11, signed `char`, and no undefined symbols
+# at link. An ELF host needs each stated.
+HOST_C_FLAGS = () if IS_DARWIN else ("-fPIC", "-D_POSIX_C_SOURCE=200809L", "-fsigned-char")
+LIBRARY_SUFFIX = ".dylib" if IS_DARWIN else ".so"
+LIBRARY_LINK_FLAGS = ("-dynamiclib",) if IS_DARWIN else ("-shared", "-Wl,--no-undefined")
 C_FLAGS = (
     "-std=c11", "-Wall", "-Wextra", "-Werror", "-fwrapv",
-    "-ferror-limit=0",
     "-Wno-unused-variable", "-Wno-unused-parameter",
     "-Wno-unused-function", "-Wno-unused-label",
     "-Wno-pointer-to-int-cast", "-Wno-int-to-pointer-cast",
@@ -32,8 +39,28 @@ C_FLAGS = (
     "-Wno-pointer-sign", "-Wno-incompatible-pointer-types",
     "-Wno-unused-but-set-variable",
     "-Wno-uninitialized", "-Wno-deprecated-non-prototype",
-    "-DCAMRY_HOST",
+    "-DCAMRY_HOST", *HOST_C_FLAGS,
 )
+
+
+@functools.lru_cache(maxsize=None)
+def _is_clang() -> bool:
+    # Only clang accepts -ferror-limit.
+    probe = subprocess.run(["cc", "-ferror-limit=0", "-E", "-x", "c", os.devnull], capture_output=True)
+    return probe.returncode == 0
+
+
+def c_flags() -> tuple[str, ...]:
+    if _is_clang():
+        return (*C_FLAGS, "-ferror-limit=0")
+    # GCC: report every diagnostic, and do not optimize on aliasing types the
+    # decompiler output does not have. The rest silence warnings clang does not
+    # raise on retained bodies.
+    return (
+        *C_FLAGS, "-fmax-errors=0", "-fno-strict-aliasing",
+        "-Wno-discarded-qualifiers", "-Wno-type-limits",
+        "-Wno-implicit-fallthrough", "-Wno-misleading-indentation",
+    )
 
 
 # Hand-written native leaves expose the ABI declared here, which can differ
@@ -89,7 +116,7 @@ def _compile_object(source: Path, flags: list[str], stamp: bytes) -> tuple[Path 
 def compile_sources(
     directory: Path, optimize: str = "-O2", *, lifted: Path | None = None,
 ) -> ctypes.CDLL:
-    library = directory / "libcamry.dylib"
+    library = directory / f"libcamry{LIBRARY_SUFFIX}"
     sources = sorted((ROOT / "src").glob("*.c"))
     from .host_rewrite import rewrite_host_translation_unit
 
@@ -113,7 +140,7 @@ def compile_sources(
     # One compile reports every diagnostic. A shard whose inputs are unchanged
     # is the cached object; the link is the only step that runs again.
     flags = [
-        optimize, *C_FLAGS,
+        optimize, *c_flags(),
         "-I", str(INCLUDE),
         "-I", str(HOST_CPU.parent),
     ]
@@ -130,7 +157,7 @@ def compile_sources(
         sys.stderr.write("\n".join(logs))
         raise SystemExit(1)
     result = subprocess.run(
-        ["cc", "-dynamiclib", "-o", str(library), *[str(path) for path in objects]],
+        ["cc", *LIBRARY_LINK_FLAGS, "-o", str(library), *[str(path) for path in objects]],
         check=False,
         text=True,
         capture_output=True,

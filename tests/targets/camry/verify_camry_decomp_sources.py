@@ -250,7 +250,7 @@ def check_promotion_declarations() -> None:
             assert actual == {**original, "cleanup_probe": probe} and not duplicates
             result = subprocess.run(
                 [
-                    "cc", "-std=c11", "-Werror", "-DCAMRY_HOST",
+                    "cc", *link.c_flags(),
                     "-I", str(header.parent), "-fsyntax-only", "-x", "c", "-",
                 ],
                 input='#include "common.h"\nint caller(void) { return cleanup_probe(); }\n',
@@ -426,7 +426,7 @@ int main(void) {
         executable = Path(directory) / "host-tables"
         result = subprocess.run(
             [
-                "cc", "-std=c11", "-Werror", "-I", str(Path(link.__file__).parent),
+                "cc", *link.c_flags(), "-I", str(Path(link.__file__).parent),
                 "-x", "c", "-", "-o", str(executable),
             ],
             input=harness, text=True, capture_output=True,
@@ -494,7 +494,7 @@ const char *command_read_fault(void) {
         shared = root / "host.so"
         result = subprocess.run(
             [
-                "cc", "-std=c11", "-Werror", "-shared", "-fPIC",
+                "cc", *link.c_flags(), "-shared", "-fPIC",
                 "-I", str(Path(link.__file__).parent), "-x", "c", "-", "-o", str(shared),
             ],
             input=harness, text=True, capture_output=True,

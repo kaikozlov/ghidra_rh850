@@ -6,8 +6,10 @@ the firmware *is*, see [OVERVIEW.md](OVERVIEW.md).
 ## Prerequisites
 
 - [Astral UV](https://docs.astral.sh/uv/) for the locked Python environment.
-- Ghidra **12.2** (tested Homebrew location `/opt/homebrew/opt/ghidra/libexec`)
-  and a full **JDK 25+**.
+- Ghidra **12.2** and a full **JDK 25+**. `tools/project/resolve_ghidra_home.sh`
+  finds Ghidra through `GHIDRA_HOME`, Homebrew's `ghidra` formula, then
+  `${XDG_DATA_HOME:-~/.local/share}/ghidra/ghidra_12.2_PUBLIC` on Linux
+  (unzip the `ghidra_12.2_PUBLIC_*.zip` release there).
 - Rust `ghidra` CLI **0.2.1** (`ghidra doctor` must pass). The CLI source is
   **vendored in-tree** at `ghidra/ghidra-cli/` (fork of
   `akiselev/ghidra-cli`). Run `make ghidra-cli` to build it into
@@ -23,29 +25,35 @@ the firmware *is*, see [OVERVIEW.md](OVERVIEW.md).
   `ghidra/ghidra_v850/README.md` and `PROVENANCE.json`).
 - Docker for target-native RH850 payload compilation/execution testing — only
   the `tools/rh850` workflows need it; read-only Ghidra analysis does not.
+  The invoking user needs access to the Docker socket (on Linux, membership in
+  the `docker` group).
   The single pinned GNU toolchain and compiled-in V850/RH850 GDB simulator are
   exposed through `tools/rh850`. On a clean machine run
   `tools/rh850 toolchain build`, then `tools/rh850 toolchain doctor` and
   `tools/rh850 toolchain self-test`. There is no compiler-profile selection or
   image override. See
   [RH850 build and execution testing](tooling/rh850-build-and-sim.md).
-
-On macOS, build the native components after installing or upgrading Ghidra:
+The release archive ships natives for `linux_x86_64` and `win_x86_64` only.
+On macOS and Linux arm64, build the native components after installing or
+upgrading Ghidra (uses the host C/C++ toolchain):
 
 ```bash
-GHIDRA_HOME="$(brew --prefix ghidra)/libexec"
+GHIDRA_HOME="$(tools/project/resolve_ghidra_home.sh)"
 "$GHIDRA_HOME/support/gradle/gradlew" -p "$GHIDRA_HOME/support/gradle" buildNatives
 ```
 
 This is Ghidra's supplied native build procedure; it installs the decompiler
-under the installation's module `build/os/` directories. The repository's
-processor and Findcrypt extensions remain isolated below `build/cache/`.
+under the installation's module `build/os/<platform>/` directories. The
+repository's processor and Findcrypt extensions remain isolated below
+`build/cache/`.
 
 There is no separate processor install step. `tools/project/install_v850_extension.sh` (invoked
 by `make verify-sleigh` and every project rebuild) compiles the vendored
 `.slaspec` sources from a disposable copy under `build/cache/processor-extension-src/`
-and installs into an isolated Ghidra user-home under `build/cache/ghidra-home/` via
-`-Duser.home`. It does **not** generate files in the vendored tree or mutate
+and installs into an isolated Ghidra user-home under `build/cache/ghidra-home/`,
+selected with `-Duser.home` and `-Dapplication.settingsdir` so every host OS
+loads the same `Library/ghidra/ghidra_12.2_PUBLIC/Extensions` layout. It does
+**not** generate files in the vendored tree or mutate
 `$GHIDRA_HOME/Ghidra/Extensions`.
 
 The default compiler is **GHS MULTI** (`default`,

@@ -53,9 +53,8 @@ def _clone_project(source: Path, destination: Path) -> None:
 
 def _run(project: Path, paths: list[Path], *, patched: bool) -> list[dict]:
     isolated_home = project.parent / f"{project.name}-home"
-    extension = (
-        isolated_home / "Library/ghidra/ghidra_12.2_PUBLIC/Extensions/Renesas_v850"
-    )
+    settings_root = isolated_home / "Library"
+    extension = settings_root / "ghidra/ghidra_12.2_PUBLIC/Extensions/Renesas_v850"
     extension.parent.mkdir(parents=True)
     build_root = Path(os.environ.get("BUILD_ROOT", REPO_ROOT / "build"))
     if not build_root.is_absolute():
@@ -65,19 +64,21 @@ def _run(project: Path, paths: list[Path], *, patched: bool) -> list[dict]:
         / "Extensions/Renesas_v850"
     )
     extension.symlink_to(canonical_extension, target_is_directory=True)
-    options = " ".join(
-        option for option in os.environ.get("GHIDRA_HEADLESS_JAVA_OPTIONS", "").split()
-        if "ghidra.external.modules=" not in option
-    )
-    java_options = " ".join(
-        option for option in os.environ.get("GHIDRA_JAVA_OPTIONS", "").split()
-        if "ghidra.external.modules=" not in option
-    )
+    # The probe's home owns the extension link; drop the canonical cache's roots.
+    def inherited(name: str) -> str:
+        return " ".join(
+            option for option in os.environ.get(name, "").split()
+            if not option.startswith(("-Dghidra.external.modules=", "-Dapplication.settingsdir="))
+        )
+
+    options = inherited("GHIDRA_HEADLESS_JAVA_OPTIONS")
+    java_options = inherited("GHIDRA_JAVA_OPTIONS")
     environment = {
         "GHIDRA_PROJECT": str(project),
         "GHIDRA_JAVA_OPTIONS": java_options,
         "GHIDRA_HEADLESS_JAVA_OPTIONS": (
-            f"{options} -Duser.home={isolated_home} -Dp1me.symbolCacheProbe=true"
+            f"{options} -Duser.home={isolated_home} "
+            f"-Dapplication.settingsdir={settings_root} -Dp1me.symbolCacheProbe=true"
         ).strip(),
         "GHIDRA_DISABLE_EMULATION_PATCH": "0" if patched else "1",
     }
