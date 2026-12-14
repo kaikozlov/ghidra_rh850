@@ -68,4 +68,7 @@ mkdir -p "$MODULE/bin"
 mv "$WORK/classes" "$MODULE/bin/main"
 PUBLISHED=$(mktemp -d "$OUTPUT_DIR/coherent-slab.XXXXXX")
 mv "$MODULE" "$PUBLISHED/"
+LINK_TMP=$(mktemp -u "$OUTPUT_DIR/.EmulationCoherentSlab.XXXXXX")
+ln -s "$(basename "$PUBLISHED")/EmulationCoherentSlab" "$LINK_TMP"
+python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$LINK_TMP" "$OUTPUT_DIR/EmulationCoherentSlab"
 printf '%s\n' "$PUBLISHED/EmulationCoherentSlab"
